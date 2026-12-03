@@ -79,6 +79,7 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
   showLegalMoves = true,
   highlightLastMove = true,
   boardTheme = 'classic-green',
+  pieceTheme = 'cburnett',
 }) => {
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{ from: string; to: string; color: 'w' | 'b' } | null>(null);
@@ -235,7 +236,7 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
                 {/* Piece */}
                 {piece && (
                   <div className="z-10 flex h-full w-full items-center justify-center p-1 drop-shadow-md">
-                    <ChessPieceSvg color={piece.color} type={piece.type} className="h-4/5 w-4/5" />
+                    <ChessPieceSvg color={piece.color} type={piece.type} pieceTheme={pieceTheme} className="h-4/5 w-4/5" />
                   </div>
                 )}
               </div>
@@ -278,7 +279,7 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
                     onClick={() => handleSelectPromotion(code)}
                     className="flex h-16 w-14 flex-col items-center justify-center gap-1 rounded-md border border-white/10 bg-[#1C2029] text-zinc-100 hover:border-teal-400/50 hover:bg-teal-500/15"
                   >
-                    <ChessPieceSvg color={pendingPromotion.color} type={code} className="h-7 w-7" />
+                    <ChessPieceSvg color={pendingPromotion.color} type={code} pieceTheme={pieceTheme} className="h-7 w-7" />
                     <span className="text-[10px] font-medium text-zinc-400">{names[code]}</span>
                   </button>
                 );

@@ -1,6 +1,5 @@
-import React from 'react';
 import { Check, Star } from 'lucide-react';
-import type { MoveClassification } from '../../types/chess';
+import type { MoveClassification, PieceThemeId } from '../../types/chess';
 import { CLASSIFICATION_META } from '../../utils/moveClassifier';
 
 export type SvgPieceType = 'k' | 'q' | 'r' | 'b' | 'n' | 'p';
@@ -9,18 +8,35 @@ export type SvgPieceColor = 'w' | 'b';
 interface ChessPieceSvgProps {
   color: SvgPieceColor;
   type: SvgPieceType;
+  pieceTheme?: PieceThemeId | string;
   className?: string;
 }
 
 export const ChessPieceSvg: React.FC<ChessPieceSvgProps> = ({
   color,
   type,
+  pieceTheme = 'cburnett',
   className = 'h-6 w-6',
 }) => {
   const isWhite = color === 'w';
-  const fill = isWhite ? '#f4f4f6' : '#1b1e24';
-  const stroke = isWhite ? '#181a20' : '#d4d4d8';
-  const detailStroke = isWhite ? '#181a20' : '#e4e4e7';
+
+  let fill = isWhite ? '#f4f4f6' : '#1b1e24';
+  let stroke = isWhite ? '#181a20' : '#d4d4d8';
+  let detailStroke = isWhite ? '#181a20' : '#e4e4e7';
+
+  if (pieceTheme === 'ivory-onyx') {
+    fill = isWhite ? '#faf2e6' : '#2b2621';
+    stroke = isWhite ? '#3d322b' : '#e6dcd0';
+    detailStroke = stroke;
+  } else if (pieceTheme === 'studio-mono') {
+    fill = isWhite ? '#ffffff' : '#111111';
+    stroke = isWhite ? '#000000' : '#ffffff';
+    detailStroke = stroke;
+  } else if (pieceTheme === 'neo-gold' || pieceTheme === 'alpha' || pieceTheme === 'royal-gold') {
+    fill = isWhite ? '#fde047' : '#1e1b18';
+    stroke = isWhite ? '#854d0e' : '#fef08a';
+    detailStroke = stroke;
+  }
 
   return (
     <svg
