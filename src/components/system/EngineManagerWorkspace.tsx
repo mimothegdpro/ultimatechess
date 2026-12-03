@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
-import { Cpu, Play, RotateCcw } from 'lucide-react';
+import { Cpu, Play, RefreshCw, RotateCcw } from 'lucide-react';
 import type { EngineConfig } from '../../types/chess';
-import { analysisEngine, DEFAULT_ENGINE_CONFIG } from '../../services/stockfishService';
+import {
+  analysisEngine,
+  DEFAULT_ENGINE_CONFIG,
+  playEngine,
+  reviewEngine,
+  threatEngine,
+} from '../../services/stockfishService';
 import { INITIAL_FEN } from '../../utils/chessTree';
 
 interface EngineManagerWorkspaceProps {
@@ -19,6 +25,8 @@ export const EngineManagerWorkspace: React.FC<EngineManagerWorkspaceProps> = ({
   const [savedNotice, setSavedNotice] = useState(false);
   const [benchmarkResult, setBenchmarkResult] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
+  const [backendMode, setBackendMode] = useState(analysisEngine.getBackendMode());
+  const [preferAsm, setPreferAsm] = useState(false);
 
   const update = (updates: Partial<EngineConfig>) => {
     const next = { ...config, ...updates };
@@ -28,20 +36,41 @@ export const EngineManagerWorkspace: React.FC<EngineManagerWorkspaceProps> = ({
     window.setTimeout(() => setSavedNotice(false), 1200);
   };
 
+  const handleToggleCompatibilityMode = async (useAsm: boolean) => {
+    setPreferAsm(useAsm);
+    [analysisEngine, reviewEngine, playEngine, threatEngine].forEach((eng) => {
+      eng.setPreferAsm(useAsm);
+    });
+    setBenchmarkResult(null);
+    setTesting(true);
+    try {
+      await analysisEngine.init();
+      setBackendMode(analysisEngine.getBackendMode());
+      setBenchmarkResult(
+        `Switched engine worker backend to ${analysisEngine.getBackendMode().toUpperCase()} (${analysisEngine.getEngineName()}).`
+      );
+    } catch (err) {
+      setBenchmarkResult(err instanceof Error ? err.message : 'Unable to switch worker backend.');
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const runEngineSelfTest = async () => {
     setTesting(true);
     setBenchmarkResult(null);
     const t0 = performance.now();
     try {
       const lines = await analysisEngine.evaluateOnce(INITIAL_FEN, 12, 1);
+      setBackendMode(analysisEngine.getBackendMode());
       const elapsed = Math.round(performance.now() - t0);
       const top = lines[0];
       if (top) {
         setBenchmarkResult(
-          `${analysisEngine.getEngineName()} verified in ${elapsed}ms · Depth ${top.depth} · Best ${top.pvSan[0] || top.pvUci[0]} (${top.scoreText}) · ${top.nps.toLocaleString()} nps`
+          `${analysisEngine.getEngineName()} [${analysisEngine.getBackendMode().toUpperCase()}] verified in ${elapsed}ms · Depth ${top.depth} · Best ${top.pvSan[0] || top.pvUci[0]} (${top.scoreText}) · ${top.nps.toLocaleString()} nps`
         );
       } else {
-        setBenchmarkResult('Engine responded but returned no principal variation.');
+        setBenchmarkResult('Engine responded cleanly without principal variation.');
       }
     } catch (err: unknown) {
       setBenchmarkResult(err instanceof Error ? err.message : 'Engine self-test failed.');
@@ -50,6 +79,15 @@ export const EngineManagerWorkspace: React.FC<EngineManagerWorkspaceProps> = ({
     }
   };
 
+  const modeLabel =
+    backendMode === 'wasm'
+      ? 'WASM Worker (/stockfish/stockfish-19-lite-single.js)'
+      : backendMode === 'asmjs'
+        ? 'Pure JS Worker (/stockfish/stockfish-19-asm.js)'
+        : backendMode === 'js-fallback'
+          ? 'In-Thread Minimax Fallback'
+          : 'Auto (WASM with ASM.js fallback)';
+
   return (
     <div className="h-full overflow-y-auto bg-[#0A0B0E] p-4 sm:p-6 lg:p-8">
       <div className="mx-auto max-w-3xl space-y-6">
@@ -57,7 +95,7 @@ export const EngineManagerWorkspace: React.FC<EngineManagerWorkspaceProps> = ({
           <div>
             <h1 className="font-display text-xl font-semibold text-zinc-100">Engine Manager</h1>
             <p className="mt-1 text-xs text-zinc-400">
-              Configure Stockfish WebAssembly UCI options, Multi-PV behavior, and strength limits.
+              Configure Stockfish Web Worker runtime (WASM / ASM.js fallback), Multi-PV behavior, and strength limits.
             </p>
           </div>
           {savedNotice && <span className="font-mono text-xs text-teal-300">Configuration saved</span>}
@@ -72,20 +110,29 @@ export const EngineManagerWorkspace: React.FC<EngineManagerWorkspaceProps> = ({
               </div>
               <div className="min-w-0">
                 <div className="font-display text-sm font-semibold text-zinc-100">{engineName}</div>
-                <div className="truncate font-mono text-xs text-zinc-400">
-                  Single-threaded WASM Web Worker · /stockfish/stockfish-19-lite-single.js
-                </div>
+                <div className="truncate font-mono text-xs text-zinc-400">{modeLabel}</div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={runEngineSelfTest}
-              disabled={testing}
-              className="flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#171A23] px-3 text-xs font-medium text-zinc-200 hover:bg-[#1E222D] disabled:opacity-50 whitespace-nowrap"
-            >
-              <Play className="h-3.5 w-3.5 text-teal-400" />
-              <span>{testing ? 'Benchmarking...' : 'Run Depth-12 Benchmark'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={testing}
+                onClick={() => void handleToggleCompatibilityMode(!preferAsm)}
+                className="flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#141720] px-2.5 text-xs text-zinc-300 hover:bg-[#1C202B] disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-amber-300" />
+                <span>{preferAsm ? 'Use WASM Primary' : 'Force ASM.js Mode'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void runEngineSelfTest()}
+                disabled={testing}
+                className="flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#171A23] px-3 text-xs font-medium text-zinc-200 hover:bg-[#1E222D] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Play className="h-3.5 w-3.5 text-teal-400" />
+                <span>{testing ? 'Benchmarking...' : 'Run Depth-12 Benchmark'}</span>
+              </button>
+            </div>
           </div>
 
           {benchmarkResult && (

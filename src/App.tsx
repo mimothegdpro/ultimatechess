@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
+import { Megaphone, X } from 'lucide-react';
 import type {
   ChatMessage,
   ClosedTabEntry,
@@ -56,6 +57,7 @@ import {
 } from './utils/chessTree';
 import { identifyOpeningByMoves } from './data/openings';
 import { playChessSound } from './utils/sound';
+import { useAuth } from './context/AuthContext';
 import { Sidebar } from './components/layout/Sidebar';
 import { WorkspaceTabBar } from './components/layout/WorkspaceTabBar';
 import { AnalysisWorkspace } from './components/analysis/AnalysisWorkspace';
@@ -69,11 +71,14 @@ import { PositionSearchWorkspace } from './components/search/PositionSearchWorks
 import { ChessHelperPanel } from './components/helper/ChessHelperPanel';
 import { HomeDashboard } from './components/home/HomeDashboard';
 import { PlayVsStockfishWorkspace } from './components/play/PlayVsStockfishWorkspace';
+import { PlayBotsWorkspace } from './components/play/PlayBotsWorkspace';
+import { ThemesLockerWorkspace } from './components/locker/ThemesLockerWorkspace';
 import { Online1v1Workspace } from './components/online/Online1v1Workspace';
 import { EngineManagerWorkspace } from './components/system/EngineManagerWorkspace';
 import { DatabaseManagerWorkspace } from './components/system/DatabaseManagerWorkspace';
 import { SettingsWorkspace } from './components/system/SettingsWorkspace';
 import { AuthModal } from './components/auth/AuthModal';
+import { AdminPanelModal } from './components/admin/AdminPanelModal';
 
 function createAnalysisTab(indexNum: number, engineConfig: EngineConfig, title?: string): WorkspaceTab {
   const tree = createTreeFromFen(INITIAL_FEN);
@@ -93,8 +98,9 @@ function createAnalysisTab(indexNum: number, engineConfig: EngineConfig, title?:
 }
 
 export default function App() {
+  const { user, activeAnnouncement, dismissAnnouncement } = useAuth();
   const [ready, setReady] = useState(false);
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>('analysis');
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('home');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1360 : false
   );
@@ -470,6 +476,28 @@ export default function App() {
     });
   }, []);
 
+  // Sync logged-in user's equipped cosmetics into local board settings
+  useEffect(() => {
+    if (!ready || !user) return;
+    setSettings((prev) => {
+      if (
+        prev.boardTheme === user.equippedBoard &&
+        prev.pieceTheme === user.equippedPiece &&
+        prev.rippleAccent === user.equippedHighlight
+      ) {
+        return prev;
+      }
+      const next: StudioSettings = {
+        ...prev,
+        boardTheme: user.equippedBoard,
+        pieceTheme: user.equippedPiece,
+        rippleAccent: user.equippedHighlight,
+      };
+      void saveSettings(next);
+      return next;
+    });
+  }, [ready, user?.id, user?.equippedBoard, user?.equippedPiece, user?.equippedHighlight]);
+
   const handleOpenGameInAnalysis = useCallback(
     (pgn: string, title: string, targetPly?: number) => {
       try {
@@ -663,7 +691,26 @@ export default function App() {
             }
           }}
           onToggleSound={() => handleUpdateSettings({ soundEnabled: !settings.soundEnabled })}
+          onOpenLocker={() => setActiveSection('locker')}
         />
+
+        {activeAnnouncement && activeAnnouncement.text && (
+          <div className="flex items-center justify-between gap-3 border-b border-amber-400/35 bg-gradient-to-r from-amber-500/20 via-amber-500/10 to-purple-500/15 px-4 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <Megaphone className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+              <span className="font-bold text-amber-200 shrink-0">{activeAnnouncement.author || 'Owner'}:</span>
+              <span className="truncate text-zinc-100">{activeAnnouncement.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => dismissAnnouncement(activeAnnouncement.id)}
+              aria-label="Dismiss announcement"
+              className="shrink-0 rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <main className="min-w-0 flex-1 overflow-hidden">
@@ -695,6 +742,24 @@ export default function App() {
                 onOpenInAnalysis={handleOpenGameInAnalysis}
                 onOpenInReview={handleSendToReview}
                 onSaveToLibrary={handleSaveTreeToLibrary}
+              />
+            )}
+
+            {activeSection === 'bots' && (
+              <PlayBotsWorkspace
+                settings={settings}
+                onUpdateSettings={handleUpdateSettings}
+                onOpenInAnalysis={handleOpenGameInAnalysis}
+                onOpenInReview={handleSendToReview}
+                onSaveToLibrary={handleSaveTreeToLibrary}
+                onOpenLocker={() => setActiveSection('locker')}
+              />
+            )}
+
+            {activeSection === 'locker' && (
+              <ThemesLockerWorkspace
+                settings={settings}
+                onUpdateSettings={handleUpdateSettings}
               />
             )}
 
@@ -941,7 +1006,8 @@ export default function App() {
           )}
         </div>
       </div>
-      <AuthModal />
+      <AuthModal onOpenLocker={() => setActiveSection('locker')} />
+      <AdminPanelModal />
     </div>
   );
 }

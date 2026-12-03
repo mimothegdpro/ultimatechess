@@ -1,7 +1,21 @@
 import React, { useState } from 'react';
-import { Plus, X, RotateCcw, Edit2, Check, MessageSquare, Menu, Volume2, VolumeX, User as UserIcon, LogIn } from 'lucide-react';
+import {
+  Plus,
+  X,
+  RotateCcw,
+  Edit2,
+  Check,
+  MessageSquare,
+  Menu,
+  Volume2,
+  VolumeX,
+  LogIn,
+  UserPlus,
+  Palette,
+} from 'lucide-react';
 import type { ClosedTabEntry, WorkspaceTab } from '../../types/chess';
 import { useAuth } from '../../context/AuthContext';
+import { OwnerCrownSvg, PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
 
 interface WorkspaceTabBarProps {
   tabs: WorkspaceTab[];
@@ -17,6 +31,7 @@ interface WorkspaceTabBarProps {
   onReopenClosedTab: (index: number) => void;
   onToggleHelper: () => void;
   onToggleSound: () => void;
+  onOpenLocker: () => void;
 }
 
 export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
@@ -33,8 +48,9 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
   onReopenClosedTab,
   onToggleHelper,
   onToggleSound,
+  onOpenLocker,
 }) => {
-  const { user, openAuthModal } = useAuth();
+  const { user, openAuthModal, openAdminModal } = useAuth();
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [showReopenMenu, setShowReopenMenu] = useState(false);
@@ -52,7 +68,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
   };
 
   return (
-    <header className="flex h-10 sm:h-11 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/[0.08] bg-[#101218] px-2 sm:px-3 select-none">
+    <header className="flex h-11 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b border-white/[0.08] bg-[#121419] px-2 sm:px-3 select-none">
       {/* Mobile Sidebar Drawer Button */}
       <button
         type="button"
@@ -76,12 +92,12 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
               onDoubleClick={() => beginRename(tab)}
               className={`group relative flex h-8 sm:h-9 max-w-[165px] sm:max-w-[205px] min-w-[92px] sm:min-w-[120px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t border-x border-t px-2.5 text-xs transition-colors ${
                 isActive
-                  ? 'border-white/[0.1] bg-[#0A0B0E] text-zinc-100'
+                  ? 'border-white/[0.1] bg-[#0B0C10] text-zinc-100'
                   : 'border-transparent bg-transparent text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200'
               }`}
             >
               {isActive && (
-                <span className="absolute top-0 left-0 right-0 h-[2px] rounded-t bg-teal-400" />
+                <span className="absolute top-0 left-0 right-0 h-[2px] rounded-t bg-[#81B64C]" />
               )}
 
               {isEditing ? (
@@ -96,12 +112,12 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
                     }}
                     onBlur={commitRename}
                     autoFocus
-                    className="w-full rounded bg-[#0A0B0E] px-1.5 py-0.5 text-xs text-zinc-100 outline-none ring-1 ring-teal-400/50"
+                    className="w-full rounded bg-[#0A0B0E] px-1.5 py-0.5 text-xs text-zinc-100 outline-none ring-1 ring-[#81B64C]/50"
                   />
                   <button
                     type="button"
                     onClick={commitRename}
-                    className="text-teal-400 hover:text-teal-300"
+                    className="text-[#81B64C] hover:text-[#95CC5C]"
                     title="Save name"
                   >
                     <Check className="h-3 w-3" />
@@ -189,60 +205,98 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
         )}
       </div>
 
-      {/* Persistent Right Actions: Account + Sound Mute + Chess Helper Drawer */}
+      {/* Persistent Right Actions: Prominent Login/SignUp OR Profile + Admin + Sound + Helper */}
       <div className="flex shrink-0 items-center gap-1.5">
+        {user ? (
+          <>
+            {user.role === 'owner' && (
+              <button
+                type="button"
+                onClick={openAdminModal}
+                title="Open Owner Control Panel"
+                className="flex h-8 items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-2.5 text-xs font-bold text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.25)] hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+              >
+                <OwnerCrownSvg className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">Admin Panel</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => openAuthModal('login')}
+              title="View profile, stats, and account settings"
+              className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                user.role === 'owner'
+                  ? 'border-amber-400/40 bg-amber-500/10 hover:border-amber-400/60'
+                  : 'border-[#81B64C]/40 bg-[#81B64C]/12 hover:border-[#81B64C]/65'
+              }`}
+            >
+              <PlayerIdentityBadge
+                username={user.username}
+                role={user.role}
+                title={user.title}
+                flair={user.flair}
+                rating={user.rating}
+                compact
+              />
+            </button>
+          </>
+        ) : (
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => openAuthModal('login')}
+              className="flex h-8 items-center gap-1.5 rounded-md border border-white/15 bg-[#1B1F27] px-3 text-xs font-semibold text-zinc-100 hover:bg-[#232834] whitespace-nowrap shrink-0"
+            >
+              <LogIn className="h-3.5 w-3.5 text-[#95CC5C]" />
+              <span>Log In</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal('register')}
+              className="flex h-8 items-center gap-1.5 rounded-md bg-[#81B64C] px-3 text-xs font-bold text-[#0C0D10] shadow-sm hover:bg-[#95CC5C] whitespace-nowrap shrink-0"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              <span>Sign Up</span>
+            </button>
+          </div>
+        )}
+
         <button
           type="button"
-          onClick={() => openAuthModal('login')}
-          title={user ? 'View account stats & rating' : 'Login, register, or continue as guest'}
-          className={`flex h-7 sm:h-8 items-center gap-1.5 rounded-md border px-2 sm:px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-            user
-              ? 'border-teal-400/30 bg-teal-500/10 text-teal-100 hover:border-teal-400/50'
-              : 'border-white/10 bg-[#161922] text-zinc-200 hover:border-white/20 hover:bg-[#1C202B]'
-          }`}
+          onClick={onOpenLocker}
+          title="Themes, Piece Styles & Event Locker"
+          className="hidden sm:flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#171A21] px-2.5 text-xs font-medium text-zinc-200 hover:border-white/20 hover:bg-[#1E222B] whitespace-nowrap shrink-0"
         >
-          {user ? (
-            <>
-              <UserIcon className="h-3.5 w-3.5 text-teal-400" />
-              <span className="hidden sm:inline max-w-[110px] truncate">
-                {user.username}
-              </span>
-              <span className="font-mono text-[11px] font-semibold text-teal-300 tabular-nums">
-                {user.rating}
-              </span>
-            </>
-          ) : (
-            <>
-              <LogIn className="h-3.5 w-3.5 text-teal-400" />
-              <span className="hidden sm:inline">Login</span>
-            </>
-          )}
+          <Palette className="h-3.5 w-3.5 text-[#95CC5C]" />
+          <span className="hidden xl:inline">Locker</span>
         </button>
+
         <button
           type="button"
           onClick={onToggleSound}
           title={soundEnabled ? 'Mute board sounds' : 'Enable board sounds'}
           aria-label={soundEnabled ? 'Mute board sounds' : 'Enable board sounds'}
-          className={`flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-md border transition-colors ${
+          className={`flex h-8 w-8 items-center justify-center rounded-md border transition-colors shrink-0 ${
             soundEnabled
-              ? 'border-white/10 bg-[#161922] text-zinc-300 hover:border-white/20 hover:text-zinc-100'
+              ? 'border-white/10 bg-[#171A21] text-zinc-300 hover:border-white/20 hover:text-zinc-100'
               : 'border-white/5 bg-[#111319] text-zinc-500 hover:text-zinc-300'
           }`}
         >
           {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
         </button>
+
         <button
           type="button"
           onClick={onToggleHelper}
           title="Toggle Chess Helper"
-          className={`flex h-7 sm:h-8 items-center gap-1.5 rounded-md border px-2.5 sm:px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
             helperOpen
               ? 'border-teal-400/40 bg-teal-500/15 text-teal-200'
-              : 'border-white/10 bg-[#161922] text-zinc-200 hover:border-white/20 hover:bg-[#1C202B]'
+              : 'border-white/10 bg-[#171A21] text-zinc-200 hover:border-white/20 hover:bg-[#1E222B]'
           }`}
         >
           <MessageSquare className="h-3.5 w-3.5 text-teal-400" />
-          <span className="hidden sm:inline">Chess Helper</span>
+          <span className="hidden lg:inline">Coach</span>
         </button>
       </div>
     </header>

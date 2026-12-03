@@ -1,7 +1,9 @@
 export type WorkspaceSection =
   | 'home'
   | 'play'
+  | 'bots'
   | 'online'
+  | 'locker'
   | 'analysis'
   | 'review'
   | 'puzzles'
@@ -111,11 +113,96 @@ export interface ClosedTabEntry {
   closedAt: number;
 }
 
-export type BoardThemeId = 'slate' | 'walnut' | 'emerald' | 'midnight' | 'obsidian' | 'tournament' | 'rosewood';
-export type PieceThemeId = 'cburnett' | 'ivory-onyx' | 'studio-mono';
-export type RippleAccentId = 'teal' | 'amber' | 'ice';
+export type BoardThemeId =
+  | 'classic-green'
+  | 'tournament-blue'
+  | 'walnut'
+  | 'neon-obsidian'
+  | 'ice'
+  | 'slate'
+  | 'emerald'
+  | 'tournament'
+  | 'rosewood'
+  | 'midnight'
+  | 'obsidian'
+  | 'founders-gold'
+  | 'celestial-gold';
+
+export type PieceThemeId = 'cburnett' | 'ivory-onyx' | 'studio-mono' | 'neo-gold';
+export type RippleAccentId = 'teal' | 'amber' | 'ice' | 'genesis-trail';
 export type MoveInputMode = 'both' | 'drag' | 'click';
 export type AnimationSpeedId = 'none' | 'fast' | 'normal' | 'smooth';
+
+export type UserRole = 'user' | 'owner';
+export type StarterSkillTier = 'beginner' | 'casual' | 'intermediate' | 'advanced';
+export type FlairId =
+  | 'none'
+  | 'pawn-spark'
+  | 'knight-crest'
+  | 'tactician-flame'
+  | 'event-beginning'
+  | 'supreme-architect';
+
+export type CosmeticCategory = 'board' | 'piece' | 'highlight' | 'flair' | 'title';
+export type CosmeticAvailability = 'free' | 'event-beginning' | 'owner-only';
+
+export interface CosmeticItem {
+  id: string;
+  catalogKey: string;
+  name: string;
+  category: CosmeticCategory;
+  description: string;
+  availability: CosmeticAvailability;
+  eventCost: number;
+  previewLight?: string;
+  previewDark?: string;
+  previewAccent?: string;
+}
+
+export interface PublicUserAccount {
+  id: string;
+  username: string;
+  role: UserRole;
+  banned: boolean;
+  rating: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  title: string;
+  flair: FlairId;
+  equippedBoard: BoardThemeId;
+  equippedPiece: PieceThemeId;
+  equippedHighlight: RippleAccentId;
+  unlockedItems: string[];
+  eventCurrency: number;
+  infiniteUnlock: boolean;
+  defeatedBots: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GlobalAnnouncement {
+  id: string;
+  text: string;
+  author: string;
+  createdAt: number;
+}
+
+export interface BotProfile {
+  id: string;
+  name: string;
+  elo: number;
+  title: string;
+  tagline: string;
+  description: string;
+  playStyle: string;
+  accentColor: string;
+  avatarVariant: 'martin' | 'emir' | 'sofia' | 'nelson' | 'danny' | 'elena' | 'master';
+  moveDelayMs: number;
+  openingLines: string[];
+  winQuote: string;
+  loseQuote: string;
+}
 
 export interface StudioSettings {
   boardTheme: BoardThemeId;

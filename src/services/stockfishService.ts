@@ -3,9 +3,11 @@ import type { EngineConfig, EngineLine } from '../types/chess';
 import { isLegalFen, uciLineToSan } from '../utils/chessTree';
 import { formatScoreText } from '../utils/moveClassifier';
 
+export type EngineBackendMode = 'uninitialized' | 'wasm' | 'asmjs' | 'js-fallback';
+
 export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   id: 'stockfish-19-wasm',
-  name: 'Stockfish 19 Lite WASM',
+  name: 'Stockfish 19 Web Worker',
   hashMb: 32,
   multiPv: 3,
   depthLimit: 18,
@@ -51,6 +53,88 @@ interface ParsedUciInfo {
   bound?: 'upperbound' | 'lowerbound';
 }
 
+const PIECE_VALUES: Record<string, number> = {
+  p: 100,
+  n: 320,
+  b: 330,
+  r: 500,
+  q: 900,
+  k: 0,
+};
+
+function evaluatePositionHeuristic(chess: Chess): number {
+  if (chess.isCheckmate()) {
+    return chess.turn() === 'w' ? -9999 : 9999;
+  }
+  if (chess.isDraw()) return 0;
+  const board = chess.board();
+  let score = 0;
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const sq = board[r][c];
+      if (!sq) continue;
+      const base = PIECE_VALUES[sq.type] ?? 0;
+      const centerBonus = (r >= 2 && r <= 5 && c >= 2 && c <= 5 ? 12 : 0);
+      const val = base + centerBonus;
+      score += sq.color === 'w' ? val : -val;
+    }
+  }
+  return score;
+}
+
+function searchEmergencyMinimax(chess: Chess, depth: number): { bestUci: string; scoreCp: number } {
+  const moves = chess.moves({ verbose: true });
+  if (moves.length === 0) {
+    return { bestUci: '', scoreCp: evaluatePositionHeuristic(chess) };
+  }
+  const maximizing = chess.turn() === 'w';
+  let bestMove = moves[0];
+  let bestScore = maximizing ? -Infinity : Infinity;
+
+  const alphaBeta = (d: number, alpha: number, beta: number, isMax: boolean): number => {
+    if (d <= 0 || chess.isGameOver()) {
+      return evaluatePositionHeuristic(chess);
+    }
+    const legal = chess.moves({ verbose: true });
+    if (isMax) {
+      let val = -Infinity;
+      for (const mv of legal) {
+        chess.move(mv);
+        val = Math.max(val, alphaBeta(d - 1, alpha, beta, false));
+        chess.undo();
+        alpha = Math.max(alpha, val);
+        if (alpha >= beta) break;
+      }
+      return val;
+    } else {
+      let val = Infinity;
+      for (const mv of legal) {
+        chess.move(mv);
+        val = Math.min(val, alphaBeta(d - 1, alpha, beta, true));
+        chess.undo();
+        beta = Math.min(beta, val);
+        if (alpha >= beta) break;
+      }
+      return val;
+    }
+  };
+
+  for (const mv of moves) {
+    chess.move(mv);
+    const val = alphaBeta(Math.max(0, depth - 1), -Infinity, Infinity, !maximizing);
+    chess.undo();
+    if (maximizing ? val > bestScore : val < bestScore) {
+      bestScore = val;
+      bestMove = mv;
+    }
+  }
+
+  return {
+    bestUci: `${bestMove.from}${bestMove.to}${bestMove.promotion ?? ''}`,
+    scoreCp: Math.round(bestScore),
+  };
+}
+
 function parseUciInfoLine(line: string, turn: 'w' | 'b'): ParsedUciInfo | null {
   if (!line.startsWith('info ')) return null;
   if (!line.includes(' score ')) return null;
@@ -81,7 +165,6 @@ function parseUciInfoLine(line: string, turn: 'w' | 'b'): ParsedUciInfo | null {
     } else if (t === 'score') {
       const kind = tokens[++i];
       const rawVal = Number(tokens[++i]);
-      // Stockfish reports from side-to-move's perspective -> convert to White perspective
       const sign = turn === 'w' ? 1 : -1;
       if (kind === 'cp' && !Number.isNaN(rawVal)) {
         scoreCp = rawVal * sign;
@@ -105,13 +188,30 @@ function pickSubOptimalMoveForLowElo(
   lines: EngineLine[],
   fallbackMove: string,
   elo: number,
-  turn: 'w' | 'b'
+  turn: 'w' | 'b',
+  fen: string
 ): string {
+  // Blunder / random move probability:
+  // For bots under 1000 ELO (e.g. 250, 800), pick random legal move ~45% of the time.
+  // For 1200 ELO (Sofia), pick random/suboptimal move ~25% of the time.
+  const randomMoveProb = elo <= 350 ? 0.45 : elo <= 950 ? 0.42 : elo <= 1300 ? 0.25 : 0.12;
+
+  if (Math.random() < randomMoveProb) {
+    try {
+      const legal = new Chess(fen).moves({ verbose: true });
+      if (legal.length > 0) {
+        const pick = legal[Math.floor(Math.random() * legal.length)];
+        return `${pick.from}${pick.to}${pick.promotion ?? ''}`;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   if (lines.length === 0) return fallbackMove;
   const top = lines[0];
   if (lines.length === 1) return top.pvUci[0] || fallbackMove;
 
-  // Score from side-to-move's viewpoint (positive = good for mover)
   const sideEval = (line: EngineLine): number => {
     const sign = turn === 'w' ? 1 : -1;
     if (line.scoreMate !== null) {
@@ -122,17 +222,15 @@ function pickSubOptimalMoveForLowElo(
   };
 
   const bestScore = sideEval(top);
-  // Below 1320, blend inaccuracy temperature smoothly (400 = very casual, 1300 = near-1320 club player)
-  const clamped = Math.max(400, Math.min(1319, elo));
-  const weakness = (1320 - clamped) / 920; // ~1.0 at 400 Elo, ~0.0 at 1320 Elo
-  const blunderChance = 0.08 + weakness * 0.48;
+  const clamped = Math.max(250, Math.min(1319, elo));
+  const weakness = (1320 - clamped) / 1070; // 1.0 at 250 Elo, 0.0 at 1320 Elo
+  const blunderChance = 0.08 + weakness * 0.58;
 
   if (Math.random() > blunderChance) {
     return top.pvUci[0] || fallbackMove;
   }
 
-  // Max acceptable cp drop scales smoothly with weakness so 400 plays human mistakes while 1100 stays solid
-  const maxDrop = 140 + weakness * 480;
+  const maxDrop = 130 + weakness * 620;
   const candidates = lines.filter((l) => {
     const drop = bestScore - sideEval(l);
     return l.pvUci[0] && drop <= maxDrop;
@@ -142,10 +240,9 @@ function pickSubOptimalMoveForLowElo(
     return top.pvUci[0] || fallbackMove;
   }
 
-  // Weight toward stronger candidates as Elo gets higher
   const idx = Math.min(
     candidates.length - 1,
-    Math.floor(Math.pow(Math.random(), 1.6 - weakness * 0.9) * candidates.length)
+    Math.floor(Math.pow(Math.random(), Math.max(0.45, 1.65 - weakness * 1.1)) * candidates.length)
   );
   return candidates[idx].pvUci[0] || fallbackMove;
 }
@@ -153,7 +250,9 @@ function pickSubOptimalMoveForLowElo(
 export class StockfishWorkerClient {
   private worker: Worker | null = null;
   private readyPromise: Promise<void> | null = null;
-  private engineName = 'Stockfish 19 WASM';
+  private engineName = 'Stockfish 19';
+  private backendMode: EngineBackendMode = 'uninitialized';
+  private preferAsm = false;
   private activeFen = '';
   private activeTurn: 'w' | 'b' = 'w';
   private lineMap = new Map<number, EngineLine>();
@@ -163,27 +262,76 @@ export class StockfishWorkerClient {
   private isSearching = false;
   private stopSent = false;
   private pendingStart: (() => void) | null = null;
+  private stopWatchdogTimer: number | null = null;
   private lastConfigSignature = '';
 
-  public async init(): Promise<string> {
-    if (this.readyPromise) {
-      await this.readyPromise;
-      return this.engineName;
+  public getBackendMode(): EngineBackendMode {
+    return this.backendMode;
+  }
+
+  public getEngineName(): string {
+    return this.engineName;
+  }
+
+  public setPreferAsm(prefer: boolean): void {
+    if (this.preferAsm === prefer) return;
+    this.preferAsm = prefer;
+    this.destroy();
+  }
+
+  private clearStopWatchdog(): void {
+    if (this.stopWatchdogTimer !== null) {
+      window.clearTimeout(this.stopWatchdogTimer);
+      this.stopWatchdogTimer = null;
     }
+  }
 
-    this.readyPromise = new Promise<void>((resolve, reject) => {
-      try {
-        const worker = new Worker('/stockfish/stockfish-19-lite-single.js');
-        this.worker = worker;
+  private spawnWorkerAttempt(
+    scriptUrl: string,
+    mode: 'wasm' | 'asmjs',
+    timeoutMs: number,
+    viaBlobWrapper = false
+  ): Promise<Worker> {
+    return new Promise<Worker>((resolve, reject) => {
+      let worker: Worker | null = null;
+      let blobUrl: string | null = null;
+      let settled = false;
+      let uciOk = false;
 
-        let uciOk = false;
-        const timeout = window.setTimeout(() => {
-          if (!uciOk) {
-            reject(new Error('Stockfish WASM initialization timed out.'));
+      const cleanupFailure = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        if (worker) {
+          worker.onmessage = null;
+          worker.onerror = null;
+          try {
+            worker.terminate();
+          } catch {
+            // ignore
           }
-        }, 15000);
+        }
+        reject(err);
+      };
 
-        worker.onmessage = (event: MessageEvent<string>) => {
+      const timer = window.setTimeout(() => {
+        cleanupFailure(new Error(`${mode.toUpperCase()} worker timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      try {
+        if (viaBlobWrapper) {
+          const absUrl = new URL(scriptUrl, window.location.origin).toString();
+          const blob = new Blob([`importScripts(${JSON.stringify(absUrl)});`], {
+            type: 'application/javascript',
+          });
+          blobUrl = URL.createObjectURL(blob);
+          worker = new Worker(blobUrl);
+        } else {
+          worker = new Worker(scriptUrl);
+        }
+
+        worker.onmessage = (event: MessageEvent<unknown>) => {
           const msg = typeof event.data === 'string' ? event.data.trim() : '';
           if (!msg) return;
 
@@ -191,33 +339,125 @@ export class StockfishWorkerClient {
             this.engineName = msg.slice('id name '.length).trim();
           } else if (msg === 'uciok') {
             uciOk = true;
-            window.clearTimeout(timeout);
-            worker.postMessage('isready');
+            worker?.postMessage('isready');
           } else if (msg === 'readyok') {
-            resolve();
-          } else if (msg.startsWith('info ')) {
-            this.handleInfo(msg);
-          } else if (msg.startsWith('bestmove ')) {
-            this.handleBestMove(msg);
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            if (blobUrl) URL.revokeObjectURL(blobUrl);
+            this.backendMode = mode;
+            resolve(worker!);
           }
         };
 
         worker.onerror = (err) => {
-          window.clearTimeout(timeout);
-          reject(new Error(err.message || 'Stockfish Web Worker error'));
+          cleanupFailure(new Error(err.message || `${mode.toUpperCase()} worker error`));
         };
 
         worker.postMessage('uci');
       } catch (err) {
-        reject(err);
+        cleanupFailure(err instanceof Error ? err : new Error(String(err)));
       }
+    });
+  }
+
+  private attachRuntimeHandlers(worker: Worker): void {
+    worker.onmessage = (event: MessageEvent<unknown>) => {
+      const msg = typeof event.data === 'string' ? event.data.trim() : '';
+      if (!msg) return;
+
+      if (msg.startsWith('id name ')) {
+        this.engineName = msg.slice('id name '.length).trim();
+      } else if (msg.startsWith('info ')) {
+        this.handleInfo(msg);
+      } else if (msg.startsWith('bestmove ')) {
+        this.handleBestMove(msg);
+      }
+    };
+
+    worker.onerror = (err) => {
+      console.warn('Stockfish worker runtime error:', err.message || err);
+      // Force clean restart on next call
+      this.isSearching = false;
+      this.stopSent = false;
+      this.clearStopWatchdog();
+      if (this.onBestMoveResolve) {
+        const resolver = this.onBestMoveResolve;
+        this.onBestMoveResolve = null;
+        resolver({ lines: Array.from(this.lineMap.values()) });
+      }
+      this.destroy();
+    };
+  }
+
+  public async init(): Promise<string> {
+    if (this.worker && (this.backendMode === 'wasm' || this.backendMode === 'asmjs')) {
+      return this.engineName;
+    }
+
+    if (this.readyPromise) {
+      await this.readyPromise;
+      return this.engineName;
+    }
+
+    this.readyPromise = (async () => {
+      const wasmHash = encodeURIComponent(
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/stockfish/stockfish-19-lite-single.wasm`
+          : '/stockfish/stockfish-19-lite-single.wasm'
+      );
+
+      const attempts: Array<{ url: string; mode: 'wasm' | 'asmjs'; timeout: number; blob: boolean }> =
+        this.preferAsm
+          ? [
+              { url: '/stockfish/stockfish-19-asm.js', mode: 'asmjs', timeout: 10000, blob: false },
+              { url: '/stockfish/stockfish-19-asm.js', mode: 'asmjs', timeout: 10000, blob: true },
+              {
+                url: `/stockfish/stockfish-19-lite-single.js#${wasmHash}`,
+                mode: 'wasm',
+                timeout: 6500,
+                blob: false,
+              },
+            ]
+          : [
+              {
+                url: `/stockfish/stockfish-19-lite-single.js#${wasmHash}`,
+                mode: 'wasm',
+                timeout: 6000,
+                blob: false,
+              },
+              { url: '/stockfish/stockfish-19-asm.js', mode: 'asmjs', timeout: 10000, blob: false },
+              { url: '/stockfish/stockfish-19-asm.js', mode: 'asmjs', timeout: 10000, blob: true },
+            ];
+
+      let lastErr: unknown = null;
+      for (const attempt of attempts) {
+        try {
+          const worker = await this.spawnWorkerAttempt(
+            attempt.url,
+            attempt.mode,
+            attempt.timeout,
+            attempt.blob
+          );
+          this.worker = worker;
+          this.lastConfigSignature = '';
+          this.attachRuntimeHandlers(worker);
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      // Neither WASM nor ASM.js Web Worker could boot -> fall back gracefully to in-thread JS minimax
+      this.backendMode = 'js-fallback';
+      this.engineName = 'Stockfish Fallback Engine';
+      console.warn('Web Worker Stockfish unavailable, using JS fallback:', lastErr);
+    })().catch((err) => {
+      this.readyPromise = null;
+      throw err;
     });
 
     await this.readyPromise;
-    return this.engineName;
-  }
-
-  public getEngineName(): string {
     return this.engineName;
   }
 
@@ -256,6 +496,7 @@ export class StockfishWorkerClient {
   private handleBestMove(line: string): void {
     this.isSearching = false;
     this.stopSent = false;
+    this.clearStopWatchdog();
     const parts = line.split(/\s+/);
     const bestMove = parts[1] && parts[1] !== '(none)' ? parts[1] : undefined;
     const sorted = Array.from(this.lineMap.values()).sort((a, b) => a.multipv - b.multipv);
@@ -295,10 +536,49 @@ export class StockfishWorkerClient {
     }
   }
 
-  private issueStopIfSearching(): void {
-    if (this.worker && this.isSearching && !this.stopSent) {
-      this.stopSent = true;
-      this.worker.postMessage('stop');
+  private scheduleSearchStart(startFn: () => void): void {
+    if (this.isSearching) {
+      this.pendingStart = startFn;
+      if (this.worker && !this.stopSent) {
+        this.stopSent = true;
+        this.worker.postMessage('stop');
+      }
+      this.clearStopWatchdog();
+      this.stopWatchdogTimer = window.setTimeout(() => {
+        if (this.pendingStart === startFn) {
+          this.isSearching = false;
+          this.stopSent = false;
+          this.pendingStart = null;
+          startFn();
+        }
+      }, 650);
+    } else {
+      startFn();
+    }
+  }
+
+  private runFallbackEvaluation(fen: string, depth: number): EngineLine[] {
+    try {
+      const chess = new Chess(fen);
+      if (chess.isGameOver()) return [];
+      const res = searchEmergencyMinimax(chess, Math.min(2, Math.max(1, depth)));
+      if (!res.bestUci) return [];
+      return [
+        {
+          multipv: 1,
+          depth: Math.min(2, depth),
+          seldepth: Math.min(2, depth),
+          nodes: 400,
+          nps: 8000,
+          scoreCp: res.scoreCp,
+          scoreMate: null,
+          scoreText: formatScoreText(res.scoreCp, null),
+          pvUci: [res.bestUci],
+          pvSan: uciLineToSan(fen, [res.bestUci]),
+        },
+      ];
+    } catch {
+      return [];
     }
   }
 
@@ -308,7 +588,6 @@ export class StockfishWorkerClient {
     onUpdate: (lines: EngineLine[], bestMove?: string) => void
   ): Promise<void> {
     await this.init();
-    if (!this.worker) return;
 
     const leg = isLegalFen(fen);
     if (!leg.valid) {
@@ -355,6 +634,12 @@ export class StockfishWorkerClient {
       return;
     }
 
+    if (!this.worker || this.backendMode === 'js-fallback') {
+      const lines = this.runFallbackEvaluation(fen, 2);
+      onUpdate(lines, lines[0]?.pvUci[0]);
+      return;
+    }
+
     const serial = ++this.searchSerial;
 
     const startSearch = () => {
@@ -372,17 +657,11 @@ export class StockfishWorkerClient {
       this.worker.postMessage(depthCmd);
     };
 
-    if (this.isSearching) {
-      this.pendingStart = startSearch;
-      this.issueStopIfSearching();
-    } else {
-      startSearch();
-    }
+    this.scheduleSearchStart(startSearch);
   }
 
   public async evaluateOnce(fen: string, depth: number, multiPv: number = 2): Promise<EngineLine[]> {
     await this.init();
-    if (!this.worker) return [];
 
     const leg = isLegalFen(fen);
     if (!leg.valid) return [];
@@ -422,20 +701,39 @@ export class StockfishWorkerClient {
       ];
     }
 
+    if (!this.worker || this.backendMode === 'js-fallback') {
+      return this.runFallbackEvaluation(fen, Math.min(2, depth));
+    }
+
     const serial = ++this.searchSerial;
 
     return new Promise<EngineLine[]>((resolve) => {
+      let finished = false;
+      const finish = (lines: EngineLine[]) => {
+        if (finished) return;
+        finished = true;
+        window.clearTimeout(guardTimer);
+        resolve(lines);
+      };
+
+      const guardTimer = window.setTimeout(() => {
+        if (serial === this.searchSerial) {
+          this.stop();
+        }
+        finish(Array.from(this.lineMap.values()).sort((a, b) => a.multipv - b.multipv));
+      }, 22000);
+
       const start = () => {
         const worker = this.worker;
         if (!worker || serial !== this.searchSerial) {
-          resolve([]);
+          finish([]);
           return;
         }
         this.activeFen = fen;
         this.activeTurn = chess.turn();
         this.lineMap.clear();
         this.onUpdateCallback = null;
-        this.onBestMoveResolve = ({ lines }) => resolve(lines);
+        this.onBestMoveResolve = ({ lines }) => finish(lines);
         this.applyOptions({
           ...DEFAULT_ENGINE_CONFIG,
           multiPv,
@@ -447,18 +745,12 @@ export class StockfishWorkerClient {
         worker.postMessage(`go depth ${depth}`);
       };
 
-      if (this.isSearching) {
-        this.pendingStart = start;
-        this.issueStopIfSearching();
-      } else {
-        start();
-      }
+      this.scheduleSearchStart(start);
     });
   }
 
   public async getBestMoveForPlay(fen: string, options: PlayMoveOptions): Promise<PlayMoveResult | null> {
     await this.init();
-    if (!this.worker) return null;
 
     const leg = isLegalFen(fen);
     if (!leg.valid) return null;
@@ -471,24 +763,46 @@ export class StockfishWorkerClient {
     const lowEloDepth =
       options.elo === 'max'
         ? 16
-        : options.elo < 650
-          ? 2
-          : options.elo < 950
-            ? 3
-            : options.elo < 1180
-              ? 4
-              : 5;
+        : options.elo <= 350
+          ? 1
+          : options.elo <= 900
+            ? 2
+            : options.elo <= 1300
+              ? 3
+              : options.elo <= 1650
+                ? 6
+                : 9;
 
     const lowSkill =
       options.elo === 'max'
         ? 20
-        : options.elo < 600
+        : options.elo <= 350
           ? 0
-          : options.elo < 850
-            ? 1
-            : options.elo < 1100
-              ? 2
-              : 4;
+          : options.elo <= 900
+            ? 2
+            : options.elo <= 1300
+              ? 5
+              : options.elo <= 1650
+                ? 10
+                : 15;
+
+    if (!this.worker || this.backendMode === 'js-fallback') {
+      const lines = this.runFallbackEvaluation(fen, isLowElo ? 1 : 2);
+      const topMove = lines[0]?.pvUci[0] || '';
+      if (!topMove) return null;
+      const chosen =
+        isLowElo && typeof options.elo === 'number'
+          ? pickSubOptimalMoveForLowElo(lines, topMove, options.elo, chess.turn(), fen)
+          : topMove;
+      return {
+        bestMoveUci: chosen,
+        lines,
+        depth: lines[0]?.depth ?? 1,
+        scoreCp: lines[0]?.scoreCp ?? 0,
+        scoreMate: null,
+        scoreText: lines[0]?.scoreText ?? '0.0',
+      };
+    }
 
     const engineConfig: EngineConfig = {
       ...DEFAULT_ENGINE_CONFIG,
@@ -503,10 +817,42 @@ export class StockfishWorkerClient {
     const serial = ++this.searchSerial;
 
     return new Promise<PlayMoveResult | null>((resolve) => {
+      let finished = false;
+      const finish = (res: PlayMoveResult | null) => {
+        if (finished) return;
+        finished = true;
+        window.clearTimeout(guardTimer);
+        resolve(res);
+      };
+
+      const guardTimer = window.setTimeout(() => {
+        const legalFallback = chess.moves({ verbose: true })[0];
+        const fallbackUci = legalFallback
+          ? `${legalFallback.from}${legalFallback.to}${legalFallback.promotion ?? ''}`
+          : '';
+        if (serial === this.searchSerial) {
+          this.stop();
+        }
+        const collected = Array.from(this.lineMap.values()).sort((a, b) => a.multipv - b.multipv);
+        const raw = collected[0]?.pvUci[0] || fallbackUci;
+        if (!raw) {
+          finish(null);
+          return;
+        }
+        finish({
+          bestMoveUci: raw,
+          lines: collected,
+          depth: collected[0]?.depth ?? 1,
+          scoreCp: collected[0]?.scoreCp ?? null,
+          scoreMate: collected[0]?.scoreMate ?? null,
+          scoreText: collected[0]?.scoreText ?? '0.0',
+        });
+      }, 20000);
+
       const start = () => {
         const worker = this.worker;
         if (!worker || serial !== this.searchSerial) {
-          resolve(null);
+          finish(null);
           return;
         }
         this.activeFen = fen;
@@ -515,7 +861,7 @@ export class StockfishWorkerClient {
         this.onUpdateCallback = null;
         this.onBestMoveResolve = ({ lines, bestMove }) => {
           if (serial !== this.searchSerial) {
-            resolve(null);
+            finish(null);
             return;
           }
           const legalFallback = chess.moves({ verbose: true })[0];
@@ -524,17 +870,17 @@ export class StockfishWorkerClient {
             : '';
           const rawMove = bestMove || lines[0]?.pvUci[0] || fallbackUci;
           if (!rawMove) {
-            resolve(null);
+            finish(null);
             return;
           }
 
           const chosenMove =
             isLowElo && typeof options.elo === 'number'
-              ? pickSubOptimalMoveForLowElo(lines, rawMove, options.elo, chess.turn())
+              ? pickSubOptimalMoveForLowElo(lines, rawMove, options.elo, chess.turn(), fen)
               : rawMove;
 
           const top = lines[0];
-          resolve({
+          finish({
             bestMoveUci: chosenMove,
             lines,
             depth: top?.depth ?? 0,
@@ -549,7 +895,6 @@ export class StockfishWorkerClient {
         this.stopSent = false;
         worker.postMessage(`position fen ${fen}`);
 
-        // Low-Elo calibration needs a bounded shallow depth so it never out-calculates 30+ moves deep
         if (isLowElo) {
           const capDepth = options.depth ? Math.min(options.depth, lowEloDepth) : lowEloDepth;
           worker.postMessage(`go depth ${capDepth}`);
@@ -568,17 +913,11 @@ export class StockfishWorkerClient {
           const bi = Math.max(0, Math.round(options.bincMs ?? 0));
           worker.postMessage(`go wtime ${wt} btime ${bt} winc ${wi} binc ${bi}`);
         } else {
-          // Unlimited / no clock: strong & responsive 1.4s or requested depth
           worker.postMessage(options.depth ? `go depth ${options.depth}` : 'go movetime 1400');
         }
       };
 
-      if (this.isSearching) {
-        this.pendingStart = start;
-        this.issueStopIfSearching();
-      } else {
-        start();
-      }
+      this.scheduleSearchStart(start);
     });
   }
 
@@ -586,22 +925,32 @@ export class StockfishWorkerClient {
     this.searchSerial++;
     this.pendingStart = null;
     this.onUpdateCallback = null;
+    this.clearStopWatchdog();
     if (this.onBestMoveResolve) {
       const r = this.onBestMoveResolve;
       this.onBestMoveResolve = null;
       r({ lines: Array.from(this.lineMap.values()) });
     }
-    this.issueStopIfSearching();
+    if (this.worker && this.isSearching && !this.stopSent) {
+      this.stopSent = true;
+      this.worker.postMessage('stop');
+    }
   }
 
   public destroy(): void {
     this.stop();
     if (this.worker) {
-      this.worker.postMessage('quit');
+      try {
+        this.worker.postMessage('quit');
+      } catch {
+        // ignore
+      }
       this.worker.terminate();
       this.worker = null;
     }
     this.readyPromise = null;
+    this.backendMode = 'uninitialized';
+    this.lastConfigSignature = '';
   }
 }
 
@@ -614,7 +963,6 @@ export async function evaluateThreatMove(fen: string): Promise<string | undefine
   try {
     const parts = fen.trim().split(/\s+/);
     if (parts.length < 4) return undefined;
-    // Flip side to move and clear en-passant square to ask Stockfish what the opponent threatens right now
     parts[1] = parts[1] === 'w' ? 'b' : 'w';
     parts[3] = '-';
     const flippedFen = parts.join(' ');

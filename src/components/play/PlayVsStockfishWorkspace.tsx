@@ -50,6 +50,7 @@ import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { BoardEditorModal } from '../board/BoardEditorModal';
 import { BoardThemeQuickButton } from '../board/BoardThemePopover';
 import { useAuth } from '../../context/AuthContext';
+import { PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
 
 interface PlayVsStockfishWorkspaceProps {
   settings: StudioSettings;
@@ -630,31 +631,37 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
     }
 
     (async () => {
-      const result = await playEngine.getBestMoveForPlay(currentFen, {
-        elo: effectiveElo,
-        timeMode,
-        wtimeMs: whiteClockMs ?? 60_000,
-        btimeMs: blackClockMs ?? 60_000,
-        wincMs: incrementSec * 1000,
-        bincMs: incrementSec * 1000,
-        moveTimeMs,
-        depth: depthCap > 0 ? depthCap : timeMode === 'depth' ? 10 : undefined,
-        moveOverheadMs,
-        hashMb,
-      });
+      try {
+        const result = await playEngine.getBestMoveForPlay(currentFen, {
+          elo: effectiveElo,
+          timeMode,
+          wtimeMs: whiteClockMs ?? 60_000,
+          btimeMs: blackClockMs ?? 60_000,
+          wincMs: incrementSec * 1000,
+          bincMs: incrementSec * 1000,
+          moveTimeMs,
+          depth: depthCap > 0 ? depthCap : timeMode === 'depth' ? 10 : undefined,
+          moveOverheadMs,
+          hashMb,
+        });
 
-      if (myEpoch !== gameEpochRef.current) return;
-      if (!result || !result.bestMoveUci) {
-        setEngineThinking(false);
-        return;
+        if (myEpoch !== gameEpochRef.current) return;
+        if (!result || !result.bestMoveUci) {
+          setEngineThinking(false);
+          return;
+        }
+
+        commitEngineMove(result.bestMoveUci, {
+          isBook: false,
+          lines: result.lines,
+          scoreCp: result.scoreCp,
+          scoreMate: result.scoreMate,
+        });
+      } catch {
+        if (myEpoch === gameEpochRef.current) {
+          setEngineThinking(false);
+        }
       }
-
-      commitEngineMove(result.bestMoveUci, {
-        isBook: false,
-        lines: result.lines,
-        scoreCp: result.scoreCp,
-        scoreMate: result.scoreMate,
-      });
     })();
     // Intentionally trigger when turn/fen/gameStatus changes cleanly
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1195,10 +1202,22 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
               seatColor === 'w' ? 'border-white/30 bg-zinc-100' : 'border-white/20 bg-zinc-800'
             }`}
           />
-          {isEngineSeat ? <Bot className="h-3.5 w-3.5 shrink-0 text-teal-400" /> : null}
-          <span className="truncate font-display text-xs font-semibold text-zinc-100">
-            {isEngineSeat ? `Stockfish 19 · ${eloLabel}` : userDisplayName}
-          </span>
+          {isEngineSeat ? (
+            <>
+              <Bot className="h-3.5 w-3.5 shrink-0 text-teal-400" />
+              <span className="truncate font-display text-xs font-semibold text-zinc-100">
+                Stockfish 19 · {eloLabel}
+              </span>
+            </>
+          ) : (
+            <PlayerIdentityBadge
+              username={userDisplayName}
+              role={user?.role}
+              title={user?.title}
+              flair={user?.flair}
+              compact
+            />
+          )}
           {capturedList.length > 0 && (
             <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[11px] text-zinc-400">
               <span className="inline-flex items-center -space-x-1">

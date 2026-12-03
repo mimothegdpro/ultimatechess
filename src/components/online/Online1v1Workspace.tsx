@@ -36,7 +36,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { MoveTree, StudioSettings } from '../../types/chess';
+import type { FlairId, MoveTree, StudioSettings, UserRole } from '../../types/chess';
 import { identifyOpeningByMoves } from '../../data/openings';
 import { addMoveToTree, createTreeFromFen, exportTreeToPgn, INITIAL_FEN } from '../../utils/chessTree';
 import { getMaterialSummary } from '../../utils/material';
@@ -46,6 +46,7 @@ import { ChessPieceSvg } from '../board/ChessPieceSvg';
 import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { BoardThemeQuickButton } from '../board/BoardThemePopover';
 import { useAuth } from '../../context/AuthContext';
+import { PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
 
 interface Online1v1WorkspaceProps {
   settings: StudioSettings;
@@ -78,6 +79,17 @@ interface OnlineChatEntry {
   timestamp: number;
 }
 
+interface OnlineSeatMeta {
+  name: string;
+  rating?: number | null;
+  role?: UserRole | null;
+  title?: string;
+  flair?: FlairId;
+  joined: boolean;
+  connected: boolean;
+  score?: number;
+}
+
 interface OnlineRoomSnapshot {
   code: string;
   isPublic?: boolean;
@@ -98,8 +110,8 @@ interface OnlineRoomSnapshot {
   blackMs: number | null;
   clockActive: boolean;
   serverNow: number;
-  white: { name: string; rating?: number | null; joined: boolean; connected: boolean; score?: number };
-  black: { name: string; rating?: number | null; joined: boolean; connected: boolean; score?: number };
+  white: OnlineSeatMeta;
+  black: OnlineSeatMeta;
   drawOfferBy: SeatColor | null;
   takebackOfferBy?: SeatColor | null;
   rematchVotes: { w: boolean; b: boolean };
@@ -119,6 +131,8 @@ interface LobbyRoomSummary {
   };
   whiteName: string;
   blackName: string;
+  whiteRole?: UserRole | null;
+  blackRole?: UserRole | null;
   whiteJoined: boolean;
   blackJoined: boolean;
   movesCount: number;
@@ -1137,6 +1151,27 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
       : null;
     const effectiveRating =
       seatRating ?? (isYou && user ? user.rating : null);
+    const seatRole = isOnline
+      ? seatColor === 'w'
+        ? room.white.role
+        : room.black.role
+      : isYou && user
+        ? user.role
+        : null;
+    const seatTitle = isOnline
+      ? seatColor === 'w'
+        ? room.white.title
+        : room.black.title
+      : isYou && user
+        ? user.title
+        : undefined;
+    const seatFlair = isOnline
+      ? seatColor === 'w'
+        ? room.white.flair
+        : room.black.flair
+      : isYou && user
+        ? user.flair
+        : undefined;
 
     return (
       <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#111319] px-2.5 py-1.5">
@@ -1146,10 +1181,13 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
               seatColor === 'w' ? 'border-white/35 bg-zinc-100' : 'border-white/20 bg-zinc-800'
             }`}
           />
-          <span className="truncate font-display text-xs font-semibold text-zinc-100">
-            {seatName}
-            {isYou ? ' (You)' : ''}
-          </span>
+          <PlayerIdentityBadge
+            username={isYou ? `${seatName} (You)` : seatName}
+            role={seatRole ?? (isYou && user ? user.role : null)}
+            title={seatTitle ?? (isYou && user ? user.title : undefined)}
+            flair={seatFlair ?? (isYou && user ? user.flair : undefined)}
+            compact
+          />
           {hasSeries && (
             <span className="shrink-0 font-mono text-[11px] font-semibold text-zinc-300 tabular-nums">
               [{formatSeriesScore(seriesScore)}]
@@ -1624,18 +1662,20 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                   <div className="flex items-center justify-between gap-2 rounded border border-white/[0.07] bg-[#0A0B0E] px-2.5 py-1.5 text-[11px]">
                     {user ? (
                       <>
-                        <span className="truncate text-zinc-300">
-                          Rated: <span className="font-semibold text-zinc-100">{user.username}</span>
-                          <span className="ml-1.5 font-mono font-semibold text-teal-300 tabular-nums">
-                            {user.rating}
-                          </span>
-                        </span>
+                        <PlayerIdentityBadge
+                          username={user.username}
+                          role={user.role}
+                          title={user.title}
+                          flair={user.flair}
+                          rating={user.rating}
+                          compact
+                        />
                         <button
                           type="button"
                           onClick={() => openAuthModal('login')}
-                          className="shrink-0 font-medium text-teal-300 hover:text-teal-200"
+                          className="shrink-0 font-medium text-emerald-300 hover:text-emerald-200"
                         >
-                          Account
+                          Profile
                         </button>
                       </>
                     ) : (
@@ -1644,9 +1684,9 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => openAuthModal('login')}
-                          className="shrink-0 rounded bg-teal-500/15 border border-teal-400/30 px-2 py-0.5 text-[10px] font-semibold text-teal-200 hover:bg-teal-500/25"
+                          className="shrink-0 rounded bg-emerald-500 border border-emerald-400/30 px-2.5 py-0.5 text-[10px] font-bold text-[#09120D] hover:bg-emerald-400"
                         >
-                          Login / Register
+                          Log In / Sign Up
                         </button>
                       </>
                     )}

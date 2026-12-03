@@ -10,6 +10,28 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { Chess } from 'chess.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import bcrypt from 'bcryptjs';
+import type {
+  BoardThemeId,
+  FlairId,
+  GlobalAnnouncement,
+  PieceThemeId,
+  PublicUserAccount,
+  RippleAccentId,
+  StarterSkillTier,
+  UserRole,
+} from './src/types/chess.ts';
+import {
+  ALL_CATALOG_ITEM_KEYS,
+  COSMETIC_CATALOG,
+  FREE_DEFAULT_ITEM_KEYS,
+  STARTER_SKILL_TIERS,
+  THE_BEGINNING_EVENT,
+  findCosmeticByKey,
+  isValidBoardTheme,
+  isValidFlair,
+  isValidHighlight,
+  isValidPieceTheme,
+} from './src/data/cosmetics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,7 +40,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const distPath = path.resolve(__dirname, 'dist');
 const distIndexPath = path.join(distPath, 'index.html');
 const isTsxRuntime = process.execArgv.some((arg) => arg.includes('tsx'));
-const isDevCommand = process.env.npm_lifecycle_event === 'dev' || isTsxRuntime;
+const isDevCommand = process.execArgv.length > 0 ? isTsxRuntime : process.env.npm_lifecycle_event === 'dev';
 const serveBuiltFrontend =
   process.env.NODE_ENV === 'production' ||
   (!isDevCommand && fs.existsSync(distIndexPath));
@@ -93,28 +115,28 @@ function sanitizePlayerRating(val: unknown): number | null {
 }
 
 // ============================================================================
-// SERVER-SIDE USER ACCOUNTS & STATS (users.json + bcryptjs + HMAC Bearer)
+// SERVER-SIDE USER ACCOUNTS, COSMETICS, EVENTS & OWNER ADMIN (users.json)
 // ============================================================================
 interface StoredUserAccount {
   id: string;
   username: string;
   usernameLower: string;
   passwordHash: string;
+  role: UserRole;
+  banned: boolean;
   rating: number;
   wins: number;
   losses: number;
   draws: number;
-  createdAt: number;
-  updatedAt: number;
-}
-
-interface PublicUserAccount {
-  id: string;
-  username: string;
-  rating: number;
-  wins: number;
-  losses: number;
-  draws: number;
+  title: string;
+  flair: FlairId;
+  equippedBoard: BoardThemeId;
+  equippedPiece: PieceThemeId;
+  equippedHighlight: RippleAccentId;
+  unlockedItems: string[];
+  eventCurrency: number;
+  infiniteUnlock: boolean;
+  defeatedBots: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -127,15 +149,31 @@ const USERNAME_PATTERN = /^[a-zA-Z0-9 _\-.]{2,24}$/;
 const usersById = new Map<string, StoredUserAccount>();
 const usersByLower = new Map<string, StoredUserAccount>();
 let usersWriteChain: Promise<void> = Promise.resolve();
+let activeAnnouncement: GlobalAnnouncement | null = null;
+
+function mergeUniqueStrings(base: string[], extra: string[]): string[] {
+  return Array.from(new Set([...base, ...extra]));
+}
 
 function toPublicUser(u: StoredUserAccount): PublicUserAccount {
   return {
     id: u.id,
     username: u.username,
+    role: u.role,
+    banned: u.banned,
     rating: u.rating,
     wins: u.wins,
     losses: u.losses,
     draws: u.draws,
+    title: u.title,
+    flair: u.flair,
+    equippedBoard: u.equippedBoard,
+    equippedPiece: u.equippedPiece,
+    equippedHighlight: u.equippedHighlight,
+    unlockedItems: u.unlockedItems,
+    eventCurrency: u.eventCurrency,
+    infiniteUnlock: u.infiniteUnlock,
+    defeatedBots: u.defeatedBots,
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
@@ -162,15 +200,40 @@ function loadUsersFromDisk(): void {
       ) {
         continue;
       }
+      const role: UserRole = u.role === 'owner' ? 'owner' : 'user';
+      const unlocked = Array.isArray(u.unlockedItems)
+        ? u.unlockedItems.filter((k): k is string => typeof k === 'string')
+        : [];
+      const mergedUnlocked =
+        role === 'owner'
+          ? mergeUniqueStrings(unlocked, ALL_CATALOG_ITEM_KEYS)
+          : mergeUniqueStrings(unlocked, FREE_DEFAULT_ITEM_KEYS);
+
       const normalized: StoredUserAccount = {
         id: u.id,
         username: u.username.slice(0, 24),
         usernameLower: u.username.toLowerCase(),
         passwordHash: u.passwordHash,
+        role,
+        banned: Boolean(u.banned),
         rating: typeof u.rating === 'number' && Number.isFinite(u.rating) ? u.rating : 1200,
         wins: typeof u.wins === 'number' && Number.isFinite(u.wins) ? Math.max(0, u.wins) : 0,
         losses: typeof u.losses === 'number' && Number.isFinite(u.losses) ? Math.max(0, u.losses) : 0,
         draws: typeof u.draws === 'number' && Number.isFinite(u.draws) ? Math.max(0, u.draws) : 0,
+        title: typeof u.title === 'string' ? u.title.slice(0, 32) : '',
+        flair: isValidFlair(u.flair) ? u.flair : 'pawn-spark',
+        equippedBoard: isValidBoardTheme(u.equippedBoard) ? u.equippedBoard : 'classic-green',
+        equippedPiece: isValidPieceTheme(u.equippedPiece) ? u.equippedPiece : 'cburnett',
+        equippedHighlight: isValidHighlight(u.equippedHighlight) ? u.equippedHighlight : 'teal',
+        unlockedItems: mergedUnlocked,
+        eventCurrency:
+          typeof u.eventCurrency === 'number' && Number.isFinite(u.eventCurrency)
+            ? Math.max(0, u.eventCurrency)
+            : 100,
+        infiniteUnlock: typeof u.infiniteUnlock === 'boolean' ? u.infiniteUnlock : role === 'owner',
+        defeatedBots: Array.isArray(u.defeatedBots)
+          ? u.defeatedBots.filter((b): b is string => typeof b === 'string')
+          : [],
         createdAt: typeof u.createdAt === 'number' ? u.createdAt : Date.now(),
         updatedAt: typeof u.updatedAt === 'number' ? u.updatedAt : Date.now(),
       };
@@ -194,6 +257,59 @@ function persistUsersToDisk(): Promise<void> {
       console.error('Failed to write users.json:', err instanceof Error ? err.message : err);
     });
   return usersWriteChain;
+}
+
+async function seedOwnerAccount(): Promise<void> {
+  const ownerLower = 'hp12lolol';
+  const existing = usersByLower.get(ownerLower);
+  const now = Date.now();
+
+  if (existing) {
+    existing.role = 'owner';
+    existing.banned = false;
+    existing.unlockedItems = mergeUniqueStrings(existing.unlockedItems, ALL_CATALOG_ITEM_KEYS);
+    if (!existing.title) existing.title = 'The Creator';
+    if (existing.flair === 'none' || existing.flair === 'pawn-spark') {
+      existing.flair = 'supreme-architect';
+    }
+    if (typeof existing.infiniteUnlock !== 'boolean') {
+      existing.infiniteUnlock = true;
+    }
+    if (existing.eventCurrency < 999999 && existing.infiniteUnlock) {
+      existing.eventCurrency = 999999;
+    }
+    await persistUsersToDisk();
+    return;
+  }
+
+  const passwordHash = await bcrypt.hash('mimoiio1#', 10);
+  const ownerUser: StoredUserAccount = {
+    id: 'usr_owner_hp12lolol',
+    username: 'hp12lolol',
+    usernameLower: ownerLower,
+    passwordHash,
+    role: 'owner',
+    banned: false,
+    rating: 2000,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    title: 'The Creator',
+    flair: 'supreme-architect',
+    equippedBoard: 'celestial-gold',
+    equippedPiece: 'neo-gold',
+    equippedHighlight: 'genesis-trail',
+    unlockedItems: [...ALL_CATALOG_ITEM_KEYS],
+    eventCurrency: 999999,
+    infiniteUnlock: true,
+    defeatedBots: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  usersById.set(ownerUser.id, ownerUser);
+  usersByLower.set(ownerUser.usernameLower, ownerUser);
+  await persistUsersToDisk();
 }
 
 function signSessionToken(user: StoredUserAccount): string {
@@ -234,7 +350,9 @@ function verifySessionToken(rawToken: unknown): StoredUserAccount | null {
     };
     if (typeof decoded.uid !== 'string' || typeof decoded.exp !== 'number') return null;
     if (decoded.exp < Date.now()) return null;
-    return usersById.get(decoded.uid) || null;
+    const found = usersById.get(decoded.uid) || null;
+    if (!found || found.banned) return null;
+    return found;
   } catch {
     return null;
   }
@@ -246,6 +364,19 @@ function getAuthenticatedUser(req: Request): StoredUserAccount | null {
     return null;
   }
   return verifySessionToken(authHeader.slice(7));
+}
+
+function requireOwner(req: Request, res: Response): StoredUserAccount | null {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return null;
+  }
+  if (user.role !== 'owner') {
+    res.status(403).json({ error: 'Owner authorization required.' });
+    return null;
+  }
+  return user;
 }
 
 function computeNewElo(playerRating: number, opponentRating: number, score: 1 | 0.5 | 0): number {
@@ -357,10 +488,11 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
     room.guestScore += 0.5;
   }
 
-  // Update persisted users.json ELO and W/L/D stats for signed-in players
   const whiteUser = room.whiteUserId ? usersById.get(room.whiteUserId) || null : null;
   const blackUser = room.blackUserId ? usersById.get(room.blackUserId) || null : null;
   const sameAccount = Boolean(whiteUser && blackUser && whiteUser.id === blackUser.id);
+  const eventActive = Date.now() < THE_BEGINNING_EVENT.endsAtMs;
+
   if (!sameAccount && (whiteUser || blackUser)) {
     const wPreRating = whiteUser ? whiteUser.rating : 1200;
     const bPreRating = blackUser ? blackUser.rating : 1200;
@@ -372,6 +504,9 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
       if (score === 1) whiteUser.wins += 1;
       else if (score === 0) whiteUser.losses += 1;
       else whiteUser.draws += 1;
+      if (eventActive) {
+        whiteUser.eventCurrency += score === 1 ? 30 : score === 0.5 ? 15 : 10;
+      }
       whiteUser.updatedAt = now;
       room.whiteRating = whiteUser.rating;
     }
@@ -382,6 +517,9 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
       if (score === 1) blackUser.wins += 1;
       else if (score === 0) blackUser.losses += 1;
       else blackUser.draws += 1;
+      if (eventActive) {
+        blackUser.eventCurrency += score === 1 ? 30 : score === 0.5 ? 15 : 10;
+      }
       blackUser.updatedAt = now;
       room.blackRating = blackUser.rating;
     }
@@ -396,6 +534,7 @@ const MAX_ROOMS = 400;
 
 interface LobbySubscriber {
   ws: WebSocket;
+  passive: boolean;
   queueTcId: string | null;
   playerName: string;
   userId: string | null;
@@ -483,11 +622,28 @@ function syncRoomClockAndCheckTimeout(room: OnlineRoom): boolean {
   return false;
 }
 
+function getSeatCosmetics(userId: string | null): {
+  role: UserRole | null;
+  title: string;
+  flair: FlairId;
+} {
+  if (!userId) return { role: null, title: '', flair: 'none' };
+  const acc = usersById.get(userId);
+  if (!acc) return { role: null, title: '', flair: 'none' };
+  return {
+    role: acc.role,
+    title: acc.title,
+    flair: acc.flair,
+  };
+}
+
 function serializeRoomSnapshot(room: OnlineRoom) {
   const clocks = getLiveClocks(room);
   const whiteIsHost = Boolean(room.whiteToken && room.whiteToken === room.hostToken);
   const whiteScore = whiteIsHost ? room.hostScore : room.guestScore;
   const blackScore = whiteIsHost ? room.guestScore : room.hostScore;
+  const whiteCos = getSeatCosmetics(room.whiteUserId);
+  const blackCos = getSeatCosmetics(room.blackUserId);
 
   return {
     code: room.code,
@@ -508,6 +664,9 @@ function serializeRoomSnapshot(room: OnlineRoom) {
     white: {
       name: room.whiteName,
       rating: room.whiteRating,
+      role: whiteCos.role,
+      title: whiteCos.title,
+      flair: whiteCos.flair,
       joined: Boolean(room.whiteToken),
       connected: room.whiteConnected,
       score: whiteScore,
@@ -515,6 +674,9 @@ function serializeRoomSnapshot(room: OnlineRoom) {
     black: {
       name: room.blackName,
       rating: room.blackRating,
+      role: blackCos.role,
+      title: blackCos.title,
+      flair: blackCos.flair,
       joined: Boolean(room.blackToken),
       connected: room.blackConnected,
       score: blackScore,
@@ -536,6 +698,12 @@ function serializeLobbySnapshot() {
     timeControl: OnlineRoom['timeControl'];
     whiteName: string;
     blackName: string;
+    whiteRole: UserRole | null;
+    blackRole: UserRole | null;
+    whiteTitle: string;
+    blackTitle: string;
+    whiteFlair: FlairId;
+    blackFlair: FlairId;
     whiteJoined: boolean;
     blackJoined: boolean;
     movesCount: number;
@@ -546,6 +714,8 @@ function serializeLobbySnapshot() {
   for (const room of onlineRooms.values()) {
     if (!room.isPublic || room.status === 'ended') continue;
     recomputePresence(room);
+    const wCos = getSeatCosmetics(room.whiteUserId);
+    const bCos = getSeatCosmetics(room.blackUserId);
     rooms.push({
       code: room.code,
       variantLabel: room.variantLabel,
@@ -554,6 +724,12 @@ function serializeLobbySnapshot() {
       timeControl: room.timeControl,
       whiteName: room.whiteName,
       blackName: room.blackName,
+      whiteRole: wCos.role,
+      blackRole: bCos.role,
+      whiteTitle: wCos.title,
+      blackTitle: bCos.title,
+      whiteFlair: wCos.flair,
+      blackFlair: bCos.flair,
       whiteJoined: Boolean(room.whiteToken),
       blackJoined: Boolean(room.blackToken),
       movesCount: room.moves.length,
@@ -569,8 +745,11 @@ function serializeLobbySnapshot() {
 
   const queueCounts: Record<string, number> = {};
   let totalQueued = 0;
+  let activeLobbyCount = 0;
   for (const sub of lobbyClients.values()) {
-    if (sub.ws.readyState === WebSocket.OPEN && sub.queueTcId) {
+    if (sub.ws.readyState !== WebSocket.OPEN) continue;
+    if (!sub.passive) activeLobbyCount++;
+    if (!sub.passive && sub.queueTcId) {
       queueCounts[sub.queueTcId] = (queueCounts[sub.queueTcId] || 0) + 1;
       totalQueued++;
     }
@@ -580,7 +759,7 @@ function serializeLobbySnapshot() {
     rooms: rooms.slice(0, 30),
     queueCounts,
     totalQueued,
-    lobbyOnline: lobbyClients.size,
+    lobbyOnline: activeLobbyCount,
   };
 }
 
@@ -590,9 +769,28 @@ function broadcastLobbyState() {
     type: 'lobby:state',
     ...serializeLobbySnapshot(),
   });
+  for (const [sock, sub] of lobbyClients.entries()) {
+    if (!sub.passive && sock.readyState === WebSocket.OPEN) {
+      sock.send(payload);
+    }
+  }
+}
+
+function broadcastAnnouncement() {
+  const payload = JSON.stringify({
+    type: 'announcement:update',
+    announcement: activeAnnouncement,
+  });
   for (const [sock] of lobbyClients.entries()) {
     if (sock.readyState === WebSocket.OPEN) {
       sock.send(payload);
+    }
+  }
+  for (const room of onlineRooms.values()) {
+    for (const [client] of room.subscribers.entries()) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
     }
   }
 }
@@ -627,6 +825,8 @@ function appendSystemChat(room: OnlineRoom, text: string) {
 }
 
 async function startServer() {
+  await seedOwnerAccount();
+
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
@@ -635,14 +835,27 @@ async function startServer() {
     res.json({
       ok: true,
       geminiConfigured: Boolean(key && key !== 'MY_GEMINI_API_KEY'),
+      eventActive: Date.now() < THE_BEGINNING_EVENT.endsAtMs,
+    });
+  });
+
+  app.get('/api/announcement', (_req: Request, res: Response) => {
+    res.json({
+      announcement: activeAnnouncement,
+      eventActive: Date.now() < THE_BEGINNING_EVENT.endsAtMs,
+      eventEndsAtMs: THE_BEGINNING_EVENT.endsAtMs,
     });
   });
 
   // ============================================================================
-  // USER AUTHENTICATION & STATS ROUTES (users.json + bcryptjs)
+  // USER AUTHENTICATION, COSMETICS & LAUNCH EVENT ROUTES
   // ============================================================================
   app.post('/api/auth/register', async (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as { username?: unknown; password?: unknown };
+    const body = (req.body ?? {}) as {
+      username?: unknown;
+      password?: unknown;
+      skillTier?: unknown;
+    };
     const username = sanitizeShortString(body.username, 24).replace(/\s+/g, ' ');
     const password = typeof body.password === 'string' ? body.password : '';
 
@@ -663,6 +876,16 @@ async function startServer() {
       return;
     }
 
+    const tierKey =
+      typeof body.skillTier === 'string' &&
+      (body.skillTier === 'beginner' ||
+        body.skillTier === 'casual' ||
+        body.skillTier === 'intermediate' ||
+        body.skillTier === 'advanced')
+        ? (body.skillTier as StarterSkillTier)
+        : 'intermediate';
+    const starterElo = STARTER_SKILL_TIERS[tierKey].elo;
+
     const passwordHash = await bcrypt.hash(password, 10);
     if (usersByLower.has(lower)) {
       res.status(409).json({ error: 'That username is already taken.' });
@@ -675,10 +898,21 @@ async function startServer() {
       username,
       usernameLower: lower,
       passwordHash,
-      rating: 1200,
+      role: 'user',
+      banned: false,
+      rating: starterElo,
       wins: 0,
       losses: 0,
       draws: 0,
+      title: '',
+      flair: 'pawn-spark',
+      equippedBoard: 'classic-green',
+      equippedPiece: 'cburnett',
+      equippedHighlight: 'teal',
+      unlockedItems: [...FREE_DEFAULT_ITEM_KEYS],
+      eventCurrency: 100,
+      infiniteUnlock: false,
+      defeatedBots: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -712,6 +946,11 @@ async function startServer() {
     const match = await bcrypt.compare(password, user.passwordHash);
     if (!match) {
       res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    if (user.banned) {
+      res.status(403).json({ error: 'This account has been suspended by the site owner.' });
       return;
     }
 
@@ -766,6 +1005,165 @@ async function startServer() {
     });
   });
 
+  app.patch('/api/auth/cosmetics', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      equippedBoard?: unknown;
+      equippedPiece?: unknown;
+      equippedHighlight?: unknown;
+      flair?: unknown;
+      title?: unknown;
+    };
+    const isOwnerCheat = user.role === 'owner' && user.infiniteUnlock;
+
+    const canUse = (catalogKey: string) => isOwnerCheat || user.unlockedItems.includes(catalogKey);
+
+    if (body.equippedBoard !== undefined) {
+      if (!isValidBoardTheme(body.equippedBoard)) {
+        res.status(400).json({ error: 'Invalid board theme.' });
+        return;
+      }
+      if (!canUse(`board:${body.equippedBoard}`)) {
+        res.status(403).json({ error: 'Board theme is locked.' });
+        return;
+      }
+      user.equippedBoard = body.equippedBoard;
+    }
+
+    if (body.equippedPiece !== undefined) {
+      if (!isValidPieceTheme(body.equippedPiece)) {
+        res.status(400).json({ error: 'Invalid piece style.' });
+        return;
+      }
+      if (!canUse(`piece:${body.equippedPiece}`)) {
+        res.status(403).json({ error: 'Piece style is locked.' });
+        return;
+      }
+      user.equippedPiece = body.equippedPiece;
+    }
+
+    if (body.equippedHighlight !== undefined) {
+      if (!isValidHighlight(body.equippedHighlight)) {
+        res.status(400).json({ error: 'Invalid highlight style.' });
+        return;
+      }
+      if (!canUse(`highlight:${body.equippedHighlight}`)) {
+        res.status(403).json({ error: 'Highlight style is locked.' });
+        return;
+      }
+      user.equippedHighlight = body.equippedHighlight;
+    }
+
+    if (body.flair !== undefined) {
+      if (!isValidFlair(body.flair)) {
+        res.status(400).json({ error: 'Invalid flair selection.' });
+        return;
+      }
+      if (!canUse(`flair:${body.flair}`)) {
+        res.status(403).json({ error: 'Flair is locked.' });
+        return;
+      }
+      user.flair = body.flair;
+    }
+
+    if (body.title !== undefined) {
+      const cleanTitle = sanitizeShortString(body.title, 32);
+      const titleKey = cleanTitle === '' ? 'title:none' : `title:${cleanTitle}`;
+      if (!canUse(titleKey)) {
+        res.status(403).json({ error: 'Title is locked.' });
+        return;
+      }
+      user.title = cleanTitle;
+    }
+
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ user: toPublicUser(user) });
+  });
+
+  app.post('/api/auth/bot-result', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { botId?: unknown; outcome?: unknown };
+    const botId = sanitizeShortString(body.botId, 48);
+    const outcome = body.outcome;
+    if (!botId || (outcome !== 'win' && outcome !== 'loss' && outcome !== 'draw')) {
+      res.status(400).json({ error: 'Valid botId and outcome are required.' });
+      return;
+    }
+
+    if (outcome === 'win' && !user.defeatedBots.includes(botId)) {
+      user.defeatedBots.push(botId);
+    }
+
+    const eventActive = Date.now() < THE_BEGINNING_EVENT.endsAtMs;
+    if (eventActive) {
+      user.eventCurrency += outcome === 'win' ? 25 : outcome === 'draw' ? 12 : 8;
+    }
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+
+    res.json({ user: toPublicUser(user) });
+  });
+
+  app.post('/api/event/claim', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in to claim event rewards.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { catalogKey?: unknown };
+    const key = sanitizeShortString(body.catalogKey, 64);
+    const item = findCosmeticByKey(key);
+    if (!item) {
+      res.status(404).json({ error: 'Reward item not found.' });
+      return;
+    }
+
+    const isOwnerBypass = user.role === 'owner' && user.infiniteUnlock;
+    if (item.availability === 'owner-only' && !isOwnerBypass) {
+      res.status(403).json({ error: 'This item is exclusive to the Owner.' });
+      return;
+    }
+
+    const eventActive = Date.now() < THE_BEGINNING_EVENT.endsAtMs;
+    if (item.availability === 'event-beginning' && !eventActive && !isOwnerBypass) {
+      res.status(410).json({
+        error: 'The Beginning 30-day event has ended. This item is now a locked legacy reward.',
+      });
+      return;
+    }
+
+    if (user.unlockedItems.includes(item.catalogKey)) {
+      res.json({ user: toPublicUser(user) });
+      return;
+    }
+
+    if (!isOwnerBypass) {
+      if (user.eventCurrency < item.eventCost) {
+        res.status(400).json({
+          error: `Requires ${item.eventCost} Event Sparks (you have ${user.eventCurrency}). Play games or defeat bots to earn more!`,
+        });
+        return;
+      }
+      user.eventCurrency -= item.eventCost;
+    }
+
+    user.unlockedItems.push(item.catalogKey);
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ user: toPublicUser(user) });
+  });
+
   app.post('/api/auth/record-game', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     if (!user) {
@@ -786,10 +1184,272 @@ async function startServer() {
     if (outcome === 'win') user.wins += 1;
     else if (outcome === 'loss') user.losses += 1;
     else user.draws += 1;
+    if (Date.now() < THE_BEGINNING_EVENT.endsAtMs) {
+      user.eventCurrency += outcome === 'win' ? 20 : outcome === 'draw' ? 10 : 6;
+    }
     user.updatedAt = Date.now();
     await persistUsersToDisk();
 
     res.json({ user: toPublicUser(user) });
+  });
+
+  // ============================================================================
+  // OWNER-ONLY ADMIN CONTROL PANEL ROUTES
+  // ============================================================================
+  app.get('/api/admin/overview', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const users = Array.from(usersById.values())
+      .map(toPublicUser)
+      .sort((a, b) => {
+        if (a.role !== b.role) return a.role === 'owner' ? -1 : 1;
+        return b.createdAt - a.createdAt;
+      });
+
+    const rooms = Array.from(onlineRooms.values()).map((room) => {
+      recomputePresence(room);
+      return {
+        code: room.code,
+        status: room.status,
+        result: room.result,
+        variantLabel: room.variantLabel,
+        whiteName: room.whiteName,
+        blackName: room.blackName,
+        movesCount: room.moves.length,
+        isPublic: room.isPublic,
+        spectators: Math.max(
+          0,
+          room.subscribers.size - (room.whiteConnected ? 1 : 0) - (room.blackConnected ? 1 : 0)
+        ),
+        createdAt: room.createdAt,
+      };
+    });
+
+    res.json({
+      users,
+      rooms,
+      announcement: activeAnnouncement,
+      eventActive: Date.now() < THE_BEGINNING_EVENT.endsAtMs,
+      eventEndsAtMs: THE_BEGINNING_EVENT.endsAtMs,
+      catalog: COSMETIC_CATALOG,
+    });
+  });
+
+  app.post('/api/admin/users/:id/ban', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const target = usersById.get(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'owner' || target.id === owner.id) {
+      res.status(400).json({ error: 'Cannot ban the Owner account.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { banned?: unknown };
+    target.banned = Boolean(body.banned);
+    target.updatedAt = Date.now();
+    await persistUsersToDisk();
+
+    res.json({ user: toPublicUser(target) });
+  });
+
+  app.patch('/api/admin/users/:id/rating', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const target = usersById.get(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { rating?: unknown };
+    const nextRating = sanitizePlayerRating(body.rating);
+    if (nextRating === null) {
+      res.status(400).json({ error: 'Rating must be between 100 and 4000.' });
+      return;
+    }
+
+    target.rating = nextRating;
+    target.updatedAt = Date.now();
+    await persistUsersToDisk();
+
+    for (const room of onlineRooms.values()) {
+      let changed = false;
+      if (room.whiteUserId === target.id) {
+        room.whiteRating = nextRating;
+        changed = true;
+      }
+      if (room.blackUserId === target.id) {
+        room.blackRating = nextRating;
+        changed = true;
+      }
+      if (changed) broadcastRoomState(room, 'room:state');
+    }
+
+    res.json({ user: toPublicUser(target) });
+  });
+
+  app.post('/api/admin/users/:id/grant', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const target = usersById.get(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      catalogKey?: unknown;
+      customTitle?: unknown;
+      addCurrency?: unknown;
+      autoEquip?: unknown;
+    };
+
+    const autoEquip = body.autoEquip !== false;
+
+    if (typeof body.catalogKey === 'string' && body.catalogKey.trim()) {
+      const item = findCosmeticByKey(body.catalogKey.trim());
+      if (!item) {
+        res.status(404).json({ error: 'Unknown cosmetic item.' });
+        return;
+      }
+      if (!target.unlockedItems.includes(item.catalogKey)) {
+        target.unlockedItems.push(item.catalogKey);
+      }
+      if (autoEquip) {
+        if (item.category === 'board') target.equippedBoard = item.id as BoardThemeId;
+        if (item.category === 'piece') target.equippedPiece = item.id as PieceThemeId;
+        if (item.category === 'highlight') target.equippedHighlight = item.id as RippleAccentId;
+        if (item.category === 'flair') target.flair = item.id as FlairId;
+        if (item.category === 'title') target.title = item.id;
+      }
+    }
+
+    if (typeof body.customTitle === 'string' && body.customTitle.trim()) {
+      const cleanTitle = sanitizeShortString(body.customTitle, 28);
+      if (cleanTitle) {
+        const key = `title:${cleanTitle}`;
+        if (!target.unlockedItems.includes(key)) {
+          target.unlockedItems.push(key);
+        }
+        target.title = cleanTitle;
+      }
+    }
+
+    if (body.addCurrency !== undefined) {
+      const delta = Math.round(Number(body.addCurrency));
+      if (Number.isFinite(delta) && delta !== 0) {
+        target.eventCurrency = Math.max(0, Math.min(9999999, target.eventCurrency + delta));
+      }
+    }
+
+    target.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ user: toPublicUser(target) });
+  });
+
+  app.patch('/api/admin/owner/instant-unlock', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as { enabled?: unknown };
+    owner.infiniteUnlock = Boolean(body.enabled);
+    if (owner.infiniteUnlock) {
+      owner.unlockedItems = mergeUniqueStrings(owner.unlockedItems, ALL_CATALOG_ITEM_KEYS);
+      if (owner.eventCurrency < 999999) owner.eventCurrency = 999999;
+    }
+    owner.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ user: toPublicUser(owner) });
+  });
+
+  app.post('/api/admin/announce', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as { text?: unknown };
+    const cleanText = sanitizeShortString(body.text, 220);
+    if (!cleanText) {
+      activeAnnouncement = null;
+    } else {
+      activeAnnouncement = {
+        id: `ann_${Date.now().toString(36)}`,
+        text: cleanText,
+        author: owner.username,
+        createdAt: Date.now(),
+      };
+    }
+    broadcastAnnouncement();
+    res.json({ announcement: activeAnnouncement });
+  });
+
+  app.post('/api/admin/rooms/:code/reset', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const code = normalizeRoomCode(req.params.code);
+    const room = onlineRooms.get(code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    room.fen = room.startFen;
+    room.moves = [];
+    room.status = room.whiteToken && room.blackToken ? 'playing' : 'waiting';
+    room.result = '*';
+    room.resultReason = '';
+    room.seriesRecorded = false;
+    room.drawOfferBy = null;
+    room.takebackOfferBy = null;
+    room.rematchVotes = { w: false, b: false };
+    room.clockActive = false;
+    room.lastTickAt = Date.now();
+    room.whiteMs = room.timeControl.mode === 'clock' ? room.timeControl.baseMs : null;
+    room.blackMs = room.timeControl.mode === 'clock' ? room.timeControl.baseMs : null;
+    room.updatedAt = Date.now();
+    appendSystemChat(room, `Room board and clocks reset by Owner (${owner.username}).`);
+    broadcastRoomState(room, 'room:state');
+    broadcastLobbyState();
+    res.json({ ok: true, room: serializeRoomSnapshot(room) });
+  });
+
+  app.post('/api/admin/rooms/:code/force-end', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const code = normalizeRoomCode(req.params.code);
+    const room = onlineRooms.get(code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { result?: unknown; reason?: unknown };
+    const result: OnlineRoom['result'] =
+      body.result === '1-0' || body.result === '0-1' || body.result === '1/2-1/2' ? body.result : '1/2-1/2';
+    const reason =
+      sanitizeShortString(body.reason, 80) || `Match concluded by Owner (${owner.username})`;
+
+    room.status = 'ended';
+    room.clockActive = false;
+    room.drawOfferBy = null;
+    room.takebackOfferBy = null;
+    room.result = result;
+    room.resultReason = reason;
+    room.updatedAt = Date.now();
+    recordRoomSeriesOutcome(room);
+    appendSystemChat(room, `${reason} (${result}).`);
+    broadcastRoomState(room, 'room:state');
+    broadcastLobbyState();
+    res.json({ ok: true, room: serializeRoomSnapshot(room) });
   });
 
   app.post('/api/chess-helper', async (req: Request, res: Response) => {
@@ -954,7 +1614,15 @@ async function startServer() {
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : 'Unexpected server error';
       console.error('Gemini chess-helper error:', errorMessage);
-      res.status(500).json({ error: errorMessage });
+      const isRateExhausted =
+        errorMessage.includes('429') ||
+        errorMessage.includes('RESOURCE_EXHAUSTED') ||
+        errorMessage.includes('rate exceeded') ||
+        errorMessage.includes('Quota exceeded');
+      const userMsg = isRateExhausted
+        ? 'Rate limit exceeded (429). Please wait a moment before asking the AI coach again, or continue playing bots and analyzing with Stockfish.'
+        : errorMessage;
+      res.status(500).json({ error: userMsg });
     }
   });
 
@@ -980,7 +1648,6 @@ async function startServer() {
     };
 
     if (onlineRooms.size >= MAX_ROOMS) {
-      // Prune oldest ended or stale room first
       let oldestKey: string | null = null;
       let oldestTime = Infinity;
       for (const [k, r] of onlineRooms.entries()) {
@@ -1174,7 +1841,7 @@ async function startServer() {
     res.json({ room: serializeRoomSnapshot(room) });
   });
 
-  // Ensure .wasm files always serve with application/wasm MIME type
+  // Ensure .wasm files always serve with application/wasm MIME type (no COOP/COEP headers)
   app.use((req, res, next) => {
     if (req.path.endsWith('.wasm')) {
       res.type('application/wasm');
@@ -1226,11 +1893,15 @@ async function startServer() {
   });
 
   // ----------------------------------------------------------------------------
-  // LIVE LOBBY & REAL QUICK-MATCH QUEUE (/ws/lobby)
+  // LIVE LOBBY, QUICK-MATCH QUEUE & GLOBAL ANNOUNCEMENTS (/ws/lobby)
   // ----------------------------------------------------------------------------
-  wssLobby.on('connection', (ws: WebSocket) => {
+  wssLobby.on('connection', (ws: WebSocket, request: http.IncomingMessage) => {
+    const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+    const passive = url.searchParams.get('passive') === '1';
+
     const sub: LobbySubscriber = {
       ws,
+      passive,
       queueTcId: null,
       playerName: 'Player',
       userId: null,
@@ -1238,8 +1909,14 @@ async function startServer() {
       joinedQueueAt: 0,
     };
     lobbyClients.set(ws, sub);
-    ws.send(JSON.stringify({ type: 'lobby:state', ...serializeLobbySnapshot() }));
-    broadcastLobbyState();
+
+    if (activeAnnouncement) {
+      ws.send(JSON.stringify({ type: 'announcement:update', announcement: activeAnnouncement }));
+    }
+    if (!passive) {
+      ws.send(JSON.stringify({ type: 'lobby:state', ...serializeLobbySnapshot() }));
+      broadcastLobbyState();
+    }
 
     let isAlive = true;
     ws.on('pong', () => {
@@ -1255,6 +1932,7 @@ async function startServer() {
     }, 25000);
 
     ws.on('message', (raw) => {
+      if (sub.passive) return;
       let msg: { type?: string; tcId?: unknown; playerName?: unknown; authToken?: unknown };
       try {
         msg = JSON.parse(raw.toString()) as typeof msg;
@@ -1270,10 +1948,10 @@ async function startServer() {
         const pUserId = authUser ? authUser.id : null;
         const pRating = authUser ? authUser.rating : null;
 
-        // Look for another waiting opponent in the same time control
         let opponent: LobbySubscriber | null = null;
         for (const candidate of lobbyClients.values()) {
           if (
+            !candidate.passive &&
             candidate.ws !== ws &&
             candidate.ws.readyState === WebSocket.OPEN &&
             candidate.queueTcId === tcId
@@ -1382,8 +2060,9 @@ async function startServer() {
     ws.on('close', () => {
       clearInterval(pingTimer);
       const wasQueued = sub.queueTcId !== null;
+      const wasActive = !sub.passive;
       lobbyClients.delete(ws);
-      if (wasQueued || lobbyClients.size > 0) {
+      if (wasQueued || (wasActive && lobbyClients.size > 0)) {
         broadcastLobbyState();
       }
     });
@@ -1612,7 +2291,6 @@ async function startServer() {
         const requester = room.takebackOfferBy;
         if (requester && requester !== seat && room.moves.length > 0) {
           const currentTurn = new Chess(room.fen).turn();
-          // If it's currently requester's turn and >=2 moves exist, pop 2 plies so requester replays their move; otherwise pop 1 ply
           const pliesToPop = currentTurn === requester && room.moves.length >= 2 ? 2 : 1;
           room.moves = room.moves.slice(0, room.moves.length - pliesToPop);
           room.fen = room.moves.length > 0 ? room.moves[room.moves.length - 1].fen : room.startFen;
@@ -1685,7 +2363,6 @@ async function startServer() {
       if (msg.type === 'rematch:request' && room.status === 'ended') {
         room.rematchVotes[seat] = true;
         if (room.rematchVotes.w && room.rematchVotes.b) {
-          // Swap sides for a fair rematch
           const prevWhiteName = room.whiteName;
           const prevWhiteUserId = room.whiteUserId;
           const prevWhiteRating = room.whiteRating;
@@ -1733,7 +2410,6 @@ async function startServer() {
     });
   });
 
-  // Periodically check active room clocks and clean up stale rooms (>2 hours inactive)
   setInterval(() => {
     const now = Date.now();
     let lobbyChanged = false;

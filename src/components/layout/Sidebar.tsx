@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Bot,
   Home,
   Microscope,
   ClipboardCheck,
@@ -14,6 +15,7 @@ import {
   Settings,
   Swords,
   Crown,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
   X,
@@ -38,12 +40,14 @@ const NAV_ITEMS: Array<{
   group: 'primary' | 'training' | 'data' | 'system';
 }> = [
   { id: 'home', label: 'Home', icon: Home, group: 'primary' },
-  { id: 'play', label: 'Play vs Stockfish', icon: Swords, group: 'primary' },
-  { id: 'online', label: '1v1 Online', icon: Users, group: 'primary' },
-  { id: 'analysis', label: 'Analysis', icon: Microscope, group: 'primary' },
+  { id: 'online', label: 'Play Online', icon: Users, group: 'primary' },
+  { id: 'bots', label: 'Play Bots', icon: Bot, group: 'primary' },
+  { id: 'play', label: 'Custom Engine', icon: Swords, group: 'primary' },
+  { id: 'locker', label: 'Themes & Locker', icon: Palette, group: 'primary' },
+  { id: 'analysis', label: 'Analysis Board', icon: Microscope, group: 'primary' },
   { id: 'review', label: 'Game Review', icon: ClipboardCheck, group: 'primary' },
   { id: 'puzzles', label: 'Puzzles', icon: Puzzle, group: 'training' },
-  { id: 'endgames', label: 'Endgame & Vision Lab', icon: Crown, group: 'training' },
+  { id: 'endgames', label: 'Endgame Lab', icon: Crown, group: 'training' },
   { id: 'repertoire', label: 'Opening Repertoire', icon: GitBranch, group: 'training' },
   { id: 'explorer', label: 'Opening Explorer', icon: Compass, group: 'training' },
   { id: 'library', label: 'Game Library', icon: Library, group: 'data' },
@@ -63,15 +67,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectSection,
 }) => {
   const renderNavContent = (isCompact: boolean, isMobileDrawer: boolean) => (
-    <div className="flex h-full flex-col bg-[#0E1015] select-none">
+    <div className="flex h-full flex-col bg-[#111317] select-none">
       {/* Brand Header */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.08] px-3">
+      <div className="flex h-11 shrink-0 items-center justify-between border-b border-white/[0.08] px-3">
         {!isCompact && (
           <div className="flex items-center gap-2.5 overflow-hidden">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-white/10 bg-[#161922] text-teal-400">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-[#81B64C]/40 bg-[#81B64C]/15 text-[#95CC5C]">
               <BrandKnightSvg className="h-4 w-4" />
             </div>
-            <span className="font-display text-sm font-semibold tracking-tight text-zinc-100 whitespace-nowrap truncate">
+            <span className="font-display text-sm font-bold tracking-tight text-zinc-100 whitespace-nowrap truncate">
               Chess Studio
             </span>
           </div>
@@ -120,13 +124,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 title={isCompact ? item.label : undefined}
                 className={`group flex w-full items-center gap-2.5 px-2.5 py-2 text-[13px] font-medium transition-colors whitespace-nowrap ${
                   isActive
-                    ? 'border-l-2 border-teal-400 bg-white/[0.06] text-zinc-100 rounded-r-md'
+                    ? 'border-l-2 border-[#81B64C] bg-[#81B64C]/12 text-zinc-100 rounded-r-md'
                     : 'rounded-md text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100'
                 }`}
               >
                 <Icon
                   className={`h-4 w-4 shrink-0 transition-colors ${
-                    isActive ? 'text-teal-400' : 'text-zinc-500 group-hover:text-zinc-300'
+                    isActive ? 'text-[#95CC5C]' : 'text-zinc-500 group-hover:text-zinc-300'
                   }`}
                 />
                 {!isCompact && <span className="truncate">{item.label}</span>}
@@ -140,7 +144,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
-      {/* Desktop / Tablet Persistent Sidebar */}
       <aside
         className={`hidden md:flex flex-col shrink-0 border-r border-white/[0.08] transition-[width] duration-200 ${
           collapsed ? 'w-14' : 'w-56'
@@ -149,7 +152,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {renderNavContent(collapsed, false)}
       </aside>
 
-      {/* Mobile Slide-Over Drawer */}
       {mobileOpen && (
         <div className="fixed inset-0 z-50 flex md:hidden">
           <div

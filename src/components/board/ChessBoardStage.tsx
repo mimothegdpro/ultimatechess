@@ -1,9 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Chess } from 'chess.js';
-import { Chessground } from 'chessground';
-import type { Api as ChessgroundApi } from 'chessground/api';
-import type { Key } from 'chessground/types';
-import type { DrawShape } from 'chessground/draw';
 import type {
   AnimationSpeedId,
   BoardThemeId,
@@ -12,17 +8,24 @@ import type {
   PieceThemeId,
   RippleAccentId,
 } from '../../types/chess';
-import { getLegalDestsForFen } from '../../utils/chessTree';
 import { CLASSIFICATION_META } from '../../utils/moveClassifier';
 import { ChessPieceSvg, ClassificationIcon } from './ChessPieceSvg';
 
-export interface RippleEventPayload {
-  id: number;
-  squares: string[];
-  isCapture: boolean;
-  isPromotion: boolean;
-  isCastle: boolean;
-}
+export const BOARD_THEME_COLORS: Record<BoardThemeId, { light: string; dark: string; border: string }> = {
+  'classic-green': { light: '#eeeed2', dark: '#769656', border: '#58743c' },
+  'tournament-blue': { light: '#dee3e6', dark: '#4b7399', border: '#385878' },
+  walnut: { light: '#e8d0b0', dark: '#a67853', border: '#8c613e' },
+  'neon-obsidian': { light: '#363d4a', dark: '#1c2129', border: '#10b981' },
+  ice: { light: '#e4eef7', dark: '#7ca1c4', border: '#5c84a8' },
+  slate: { light: '#b6c0cc', dark: '#637385', border: '#4a5968' },
+  emerald: { light: '#d7e2d9', dark: '#4b7462', border: '#395b4c' },
+  tournament: { light: '#eeeed2', dark: '#769656', border: '#58743c' },
+  rosewood: { light: '#e6d2c0', dark: '#8b4c42', border: '#6e3931' },
+  midnight: { light: '#899bb2', dark: '#334358', border: '#222f42' },
+  obsidian: { light: '#525866', dark: '#282c35', border: '#1a1d24' },
+  'founders-gold': { light: '#f3dfac', dark: '#8f6a2b', border: '#b5883d' },
+  'celestial-gold': { light: '#ffe694', dark: '#1b1824', border: '#f59e0b' },
+};
 
 interface ChessBoardStageProps {
   fen: string;
@@ -61,510 +64,190 @@ interface ChessBoardStageProps {
   onPremoveChange?: (premove: [string, string] | null) => void;
 }
 
-function getAnimationConfig(speed: AnimationSpeedId): { enabled: boolean; duration: number } {
-  switch (speed) {
-    case 'none':
-      return { enabled: false, duration: 0 };
-    case 'fast':
-      return { enabled: true, duration: 90 };
-    case 'smooth':
-      return { enabled: true, duration: 280 };
-    case 'normal':
-    default:
-      return { enabled: true, duration: 180 };
-  }
-}
-
-function squareToPercentCenter(square: string, orientation: 'white' | 'black'): { leftPct: number; topPct: number } | null {
-  if (!square || square.length < 2) return null;
-  const fileIdx = 'abcdefgh'.indexOf(square[0]);
-  const rankIdx = '12345678'.indexOf(square[1]);
-  if (fileIdx === -1 || rankIdx === -1) return null;
-
-  const col = orientation === 'white' ? fileIdx : 7 - fileIdx;
-  const row = orientation === 'white' ? 7 - rankIdx : rankIdx;
-
-  return {
-    leftPct: (col + 0.5) * 12.5,
-    topPct: (row + 0.5) * 12.5,
-  };
-}
-
-function getRippleColors(accent: RippleAccentId, isPromotion: boolean): { border: string; bloom: string } {
-  if (isPromotion) {
-    return {
-      border: 'rgba(251, 191, 36, 0.85)',
-      bloom: 'rgba(251, 191, 36, 0.25)',
-    };
-  }
-  if (accent === 'amber') {
-    return {
-      border: 'rgba(245, 158, 11, 0.8)',
-      bloom: 'rgba(245, 158, 11, 0.22)',
-    };
-  }
-  if (accent === 'ice') {
-    return {
-      border: 'rgba(147, 197, 253, 0.82)',
-      bloom: 'rgba(147, 197, 253, 0.22)',
-    };
-  }
-  return {
-    border: 'rgba(45, 212, 191, 0.82)',
-    bloom: 'rgba(45, 212, 191, 0.22)',
-  };
-}
-
 export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
   fen,
   orientation,
   lastMove,
   lastMoveMeta,
-  bestMoveUci,
-  threatMoveUci,
-  showBestMoveArrow = true,
-  showThreatArrow = false,
-  boardTheme,
-  pieceTheme,
-  waterRippleEnabled,
-  rippleAccent,
-  showCoordinates,
+  showCoordinates = true,
   showClassificationBadge = true,
   interactive = true,
   allowedTurnColor = 'both',
   onMove,
-  rippleTriggerKey,
   blindfoldMode = false,
-  premovesEnabled = false,
-  allowPremove = false,
-  autoQueen = false,
-  animationSpeed = 'normal',
-  moveInputMode = 'both',
+  autoQueen = true,
   showLegalMoves = true,
   highlightLastMove = true,
-  premoveResetKey,
-  onPremoveChange,
+  boardTheme = 'classic-green',
 }) => {
-  const boardContainerRef = useRef<HTMLDivElement | null>(null);
-  const cgApiRef = useRef<ChessgroundApi | null>(null);
-  const onMoveRef = useRef(onMove);
-  onMoveRef.current = onMove;
-  const onPremoveChangeRef = useRef(onPremoveChange);
-  onPremoveChangeRef.current = onPremoveChange;
-  const autoQueenRef = useRef(autoQueen);
-  autoQueenRef.current = autoQueen;
-
+  const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{ from: string; to: string; color: 'w' | 'b' } | null>(null);
-  const [ripples, setRipples] = useState<RippleEventPayload[]>([]);
-  const lastRippleSignatureRef = useRef<string>('');
-  const rippleCounterRef = useRef(0);
 
-  const chessState = useMemo(() => {
+  const chess = useMemo(() => {
     try {
-      const c = new Chess(fen);
-      return {
-        valid: true,
-        turn: c.turn() === 'w' ? ('white' as const) : ('black' as const),
-        inCheck: c.inCheck(),
-        dests: getLegalDestsForFen(fen),
-      };
+      return new Chess(fen);
     } catch {
-      return {
-        valid: false,
-        turn: 'white' as const,
-        inCheck: false,
-        dests: new Map<string, string[]>(),
-      };
+      return new Chess();
     }
   }, [fen]);
 
-  const syncBoardRef = useRef<() => void>(() => {});
-  const latestFenRef = useRef(fen);
-  latestFenRef.current = fen;
+  const turnColor = chess.turn() === 'w' ? 'white' : 'black';
+  const isPlayersTurn = interactive && (allowedTurnColor === 'both' || allowedTurnColor === turnColor);
 
-  const canPremoveNow = Boolean(
-    premovesEnabled &&
-      allowPremove &&
-      (allowedTurnColor === 'white' || allowedTurnColor === 'black') &&
-      chessState.turn !== allowedTurnColor
-  );
+  const legalDestinations = useMemo(() => {
+    if (!selectedSquare || !isPlayersTurn) return new Set<string>();
+    try {
+      const moves = chess.moves({ square: selectedSquare as any, verbose: true });
+      return new Set(moves.map((m) => m.to));
+    } catch {
+      return new Set<string>();
+    }
+  }, [chess, selectedSquare, isPlayersTurn]);
 
-  syncBoardRef.current = () => {
-    const api = cgApiRef.current;
-    if (!api) return;
-    if (boardContainerRef.current) {
-      boardContainerRef.current.dataset.fen = fen;
+  const themeColors = BOARD_THEME_COLORS[boardTheme] || BOARD_THEME_COLORS['classic-green'];
+
+  const files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const ranks = ['8', '7', '6', '5', '4', '3', '2', '1'];
+
+  const displayFiles = orientation === 'white' ? files : [...files].reverse();
+  const displayRanks = orientation === 'white' ? ranks : [...ranks].reverse();
+
+  const handleSquareClick = (square: string) => {
+    if (!isPlayersTurn) return;
+
+    if (selectedSquare === square) {
+      setSelectedSquare(null);
+      return;
     }
 
-    const shapes: DrawShape[] = [];
-    if (showBestMoveArrow && bestMoveUci && bestMoveUci.length >= 4) {
-      shapes.push({
-        orig: bestMoveUci.slice(0, 2) as Key,
-        dest: bestMoveUci.slice(2, 4) as Key,
-        brush: 'green',
-      });
-    }
-    if (showThreatArrow && threatMoveUci && threatMoveUci.length >= 4) {
-      shapes.push({
-        orig: threatMoveUci.slice(0, 2) as Key,
-        dest: threatMoveUci.slice(2, 4) as Key,
-        brush: 'red',
-      });
-    }
+    if (selectedSquare && legalDestinations.has(square)) {
+      try {
+        const piece = chess.get(selectedSquare as any);
+        const isPawn = piece?.type === 'p';
+        const targetRank = square[1];
+        if (isPawn && ((piece.color === 'w' && targetRank === '8') || (piece.color === 'b' && targetRank === '1'))) {
+          if (autoQueen) {
+            onMove({ from: selectedSquare, to: square, promotion: 'q' });
+            setSelectedSquare(null);
+            return;
+          }
+          setPendingPromotion({ from: selectedSquare, to: square, color: piece.color });
+          setSelectedSquare(null);
+          return;
+        }
 
-    const isPlayersTurn =
-      interactive && (allowedTurnColor === 'both' || allowedTurnColor === chessState.turn);
-    const movableColor = isPlayersTurn
-      ? chessState.turn
-      : canPremoveNow
-        ? allowedTurnColor
-        : undefined;
-    const canInteractAny = Boolean(isPlayersTurn || canPremoveNow);
-    const animCfg = getAnimationConfig(animationSpeed);
-
-    api.set({
-      fen,
-      orientation,
-      coordinates: showCoordinates,
-      turnColor: chessState.turn,
-      check: chessState.inCheck,
-      lastMove: lastMove ? ([lastMove[0] as Key, lastMove[1] as Key] as [Key, Key]) : undefined,
-      highlight: {
-        lastMove: highlightLastMove,
-        check: true,
-      },
-      animation: animCfg,
-      movable: {
-        free: false,
-        color: movableColor,
-        dests: isPlayersTurn ? (chessState.dests as Map<Key, Key[]>) : new Map(),
-        showDests: showLegalMoves,
-      },
-      premovable: {
-        enabled: canPremoveNow,
-        showDests: showLegalMoves,
-        castle: true,
-        events: {
-          set: (orig, dest) => {
-            onPremoveChangeRef.current?.([orig, dest]);
-          },
-          unset: () => {
-            onPremoveChangeRef.current?.(null);
-          },
-        },
-      },
-      draggable: {
-        enabled: canInteractAny && moveInputMode !== 'click',
-        showGhost: true,
-      },
-      selectable: {
-        enabled: canInteractAny && moveInputMode !== 'drag',
-      },
-      drawable: {
-        autoShapes: shapes,
-      },
-    });
-
-    if (!premovesEnabled || (!canPremoveNow && !isPlayersTurn)) {
-      if (api.state.premovable.current) {
-        api.cancelPremove();
+        onMove({ from: selectedSquare, to: square });
+        setSelectedSquare(null);
+      } catch {
+        setSelectedSquare(null);
       }
+      return;
+    }
+
+    const piece = chess.get(square as any);
+    if (piece && piece.color === chess.turn()) {
+      setSelectedSquare(square);
+    } else {
+      setSelectedSquare(null);
     }
   };
 
-  // Initialize Chessground once
-  useEffect(() => {
-    const el = boardContainerRef.current;
-    if (!el) return;
-
-    const isPlayersTurnInit =
-      interactive && (allowedTurnColor === 'both' || allowedTurnColor === chessState.turn);
-    const movableColorInit = isPlayersTurnInit
-      ? chessState.turn
-      : canPremoveNow
-        ? allowedTurnColor
-        : undefined;
-    const canInteractInit = Boolean(isPlayersTurnInit || canPremoveNow);
-
-    const api = Chessground(el, {
-      fen,
-      orientation,
-      coordinates: showCoordinates,
-      highlight: {
-        lastMove: highlightLastMove,
-        check: true,
-      },
-      animation: getAnimationConfig(animationSpeed),
-      movable: {
-        free: false,
-        color: movableColorInit,
-        dests: isPlayersTurnInit ? (chessState.dests as Map<Key, Key[]>) : new Map(),
-        showDests: showLegalMoves,
-        events: {
-          after: (orig: Key, dest: Key) => {
-            const fenBeforeMove = el.dataset.fen || latestFenRef.current;
-            try {
-              const currentChess = new Chess(fenBeforeMove);
-              const piece = currentChess.get(orig as Parameters<Chess['get']>[0]);
-              const isPawn = piece?.type === 'p';
-              const targetRank = dest[1];
-              if (
-                isPawn &&
-                ((piece.color === 'w' && targetRank === '8') ||
-                  (piece.color === 'b' && targetRank === '1'))
-              ) {
-                if (autoQueenRef.current) {
-                  onMoveRef.current({ from: orig, to: dest, promotion: 'q' });
-                  window.requestAnimationFrame(() => {
-                    if (latestFenRef.current === fenBeforeMove) {
-                      syncBoardRef.current();
-                    }
-                  });
-                  return;
-                }
-                setPendingPromotion({ from: orig, to: dest, color: piece.color });
-                return;
-              }
-            } catch {
-              // ignore
-            }
-            onMoveRef.current({ from: orig, to: dest });
-            window.requestAnimationFrame(() => {
-              if (latestFenRef.current === fenBeforeMove) {
-                syncBoardRef.current();
-              }
-            });
-          },
-        },
-      },
-      premovable: {
-        enabled: canPremoveNow,
-        showDests: showLegalMoves,
-        castle: true,
-        events: {
-          set: (orig, dest) => {
-            onPremoveChangeRef.current?.([orig, dest]);
-          },
-          unset: () => {
-            onPremoveChangeRef.current?.(null);
-          },
-        },
-      },
-      draggable: {
-        enabled: canInteractInit && moveInputMode !== 'click',
-        showGhost: true,
-      },
-      selectable: {
-        enabled: canInteractInit && moveInputMode !== 'drag',
-      },
-      drawable: {
-        enabled: true,
-        visible: true,
-      },
-    });
-
-    cgApiRef.current = api;
-
-    let redrawRaf: number | null = null;
-    const resizeObserver = new ResizeObserver(() => {
-      if (redrawRaf !== null) {
-        window.cancelAnimationFrame(redrawRaf);
-      }
-      redrawRaf = window.requestAnimationFrame(() => {
-        redrawRaf = null;
-        api.redrawAll();
-      });
-    });
-    resizeObserver.observe(el);
-
-    return () => {
-      if (redrawRaf !== null) {
-        window.cancelAnimationFrame(redrawRaf);
-      }
-      resizeObserver.disconnect();
-      api.destroy();
-      cgApiRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Sync Chessground state whenever FEN, orientation, theme, settings, or arrows change
-  useEffect(() => {
-    syncBoardRef.current();
-  }, [
-    fen,
-    orientation,
-    lastMove,
-    bestMoveUci,
-    threatMoveUci,
-    showBestMoveArrow,
-    showThreatArrow,
-    showCoordinates,
-    interactive,
-    allowedTurnColor,
-    chessState,
-    premovesEnabled,
-    allowPremove,
-    animationSpeed,
-    moveInputMode,
-    showLegalMoves,
-    highlightLastMove,
-  ]);
-
-  // Execute queued premove when turn switches back to the player
-  useEffect(() => {
-    const api = cgApiRef.current;
-    if (!api) return;
-    if (!premovesEnabled || !interactive) return;
-    const isPlayersTurn =
-      allowedTurnColor === 'both' || allowedTurnColor === chessState.turn;
-    if (!isPlayersTurn) return;
-    if (!api.state.premovable.current) return;
-
-    const scheduledFen = fen;
-    const timer = window.setTimeout(() => {
-      if (latestFenRef.current !== scheduledFen) return;
-      const currentApi = cgApiRef.current;
-      if (!currentApi || !currentApi.state.premovable.current) return;
-      currentApi.playPremove();
-    }, 45);
-
-    return () => window.clearTimeout(timer);
-  }, [fen, interactive, allowedTurnColor, chessState.turn, premovesEnabled]);
-
-  // Clear queued premove when reset key changes (new game, resign, manual cancel)
-  useEffect(() => {
-    if (premoveResetKey === undefined) return;
-    const api = cgApiRef.current;
-    if (!api) return;
-    if (api.state.premovable.current) {
-      api.cancelPremove();
-    }
-  }, [premoveResetKey]);
-
-  // Allow Escape key to cancel a queued premove
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      const api = cgApiRef.current;
-      if (api?.state.premovable.current) {
-        api.cancelPremove();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  // Trigger signature Water Ripple Animation when a piece lands on a destination square
-  useEffect(() => {
-    if (!waterRippleEnabled || !lastMove) return;
-    const [fromSq, toSq] = lastMove;
-    const sig = `${rippleTriggerKey ?? ''}|${fen}|${fromSq}|${toSq}`;
-    if (sig === lastRippleSignatureRef.current) return;
-    lastRippleSignatureRef.current = sig;
-
-    const squares = [toSq];
-    if (lastMoveMeta?.isCastle) {
-      const rookMap: Record<string, string> = {
-        g1: 'f1',
-        c1: 'd1',
-        g8: 'f8',
-        c8: 'd8',
-      };
-      if (rookMap[toSq]) squares.push(rookMap[toSq]);
-    }
-
-    const id = ++rippleCounterRef.current;
-    const payload: RippleEventPayload = {
-      id,
-      squares,
-      isCapture: Boolean(lastMoveMeta?.isCapture),
-      isPromotion: Boolean(lastMoveMeta?.isPromotion),
-      isCastle: Boolean(lastMoveMeta?.isCastle),
-    };
-
-    setRipples((prev) => [...prev.slice(-3), payload]);
-
-    const timer = window.setTimeout(() => {
-      setRipples((prev) => prev.filter((r) => r.id !== id));
-    }, 640);
-
-    return () => window.clearTimeout(timer);
-  }, [fen, lastMove, lastMoveMeta, waterRippleEnabled, rippleTriggerKey]);
+  const handleSelectPromotion = (piece: 'q' | 'r' | 'b' | 'n') => {
+    if (!pendingPromotion) return;
+    onMove({ from: pendingPromotion.from, to: pendingPromotion.to, promotion: piece });
+    setPendingPromotion(null);
+  };
 
   const badgePos = useMemo(() => {
     if (!showClassificationBadge || !lastMove || !lastMoveMeta?.classification) return null;
-    const center = squareToPercentCenter(lastMove[1], orientation);
-    if (!center) return null;
+    const [_, toSq] = lastMove;
+    const fileIdx = files.indexOf(toSq[0]);
+    const rankIdx = ranks.indexOf(toSq[1]);
+    if (fileIdx === -1 || rankIdx === -1) return null;
+
+    const col = orientation === 'white' ? fileIdx : 7 - fileIdx;
+    const row = orientation === 'white' ? 7 - rankIdx : rankIdx;
+
     return {
-      ...center,
+      leftPct: (col + 0.5) * 12.5,
+      topPct: (row + 0.5) * 12.5,
       meta: CLASSIFICATION_META[lastMoveMeta.classification],
       classification: lastMoveMeta.classification,
     };
   }, [showClassificationBadge, lastMove, lastMoveMeta, orientation]);
 
-  const handleSelectPromotion = (piece: 'q' | 'r' | 'b' | 'n') => {
-    if (!pendingPromotion) return;
-    const { from, to } = pendingPromotion;
-    const fenBeforeMove = latestFenRef.current;
-    setPendingPromotion(null);
-    onMoveRef.current({ from, to, promotion: piece });
-    window.requestAnimationFrame(() => {
-      if (latestFenRef.current === fenBeforeMove) {
-        syncBoardRef.current();
-      }
-    });
-  };
-
   return (
     <div
-      className={`relative aspect-square w-full overflow-hidden rounded-md border border-white/10 shadow-2xl board-theme-${boardTheme} piece-theme-${pieceTheme} ${blindfoldMode ? 'blindfold-board' : ''}`}
+      className="relative aspect-square w-full select-none overflow-hidden rounded-md shadow-2xl"
+      style={{
+        border: `3px solid ${themeColors.border}`,
+        backgroundColor: themeColors.dark,
+      }}
     >
-      <div ref={boardContainerRef} className="h-full w-full" />
+      <div className="grid h-full w-full grid-cols-8 grid-rows-8">
+        {displayRanks.map((rank, rIdx) =>
+          displayFiles.map((file, fIdx) => {
+            const square = `${file}${rank}`;
+            const isLight = (rIdx + fIdx) % 2 === 0;
+            const piece = blindfoldMode ? null : chess.get(square as any);
+            const isSelected = selectedSquare === square;
+            const isLegalDest = legalDestinations.has(square);
+            const isLastMove = highlightLastMove && lastMove && (lastMove[0] === square || lastMove[1] === square);
 
-      {/* Signature Water Ripple Overlay Layer */}
-      <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
-        {ripples.map((rip) => {
-          const colors = getRippleColors(rippleAccent, rip.isPromotion);
-          return rip.squares.map((sq, sqIdx) => {
-            const center = squareToPercentCenter(sq, orientation);
-            if (!center) return null;
+            let bg = isLight ? themeColors.light : themeColors.dark;
+            if (isSelected) bg = 'rgba(45, 212, 191, 0.45)';
+            else if (isLastMove) bg = 'rgba(45, 212, 191, 0.28)';
+
             return (
-              <React.Fragment key={`${rip.id}_${sq}_${sqIdx}`}>
-                <div
-                  className="cs-ripple-square-bloom"
-                  style={{
-                    left: `${center.leftPct - 6.25}%`,
-                    top: `${center.topPct - 6.25}%`,
-                    width: '12.5%',
-                    height: '12.5%',
-                    backgroundColor: colors.bloom,
-                  }}
-                />
-                {[0, 95, 190].map((delayMs, ringIdx) => (
+              <div
+                key={square}
+                onClick={() => handleSquareClick(square)}
+                className="relative flex items-center justify-center cursor-pointer transition-colors"
+                style={{ backgroundColor: bg }}
+              >
+                {/* Coordinates */}
+                {showCoordinates && fIdx === 0 && (
                   <span
-                    key={ringIdx}
-                    className={`cs-ripple-ring ${rip.isCapture ? 'cs-ripple-ring-capture' : ''}`}
-                    style={{
-                      left: `${center.leftPct}%`,
-                      top: `${center.topPct}%`,
-                      width: '12.5%',
-                      height: '12.5%',
-                      borderColor: colors.border,
-                      animationDelay: `${delayMs + sqIdx * 55}ms`,
-                    }}
+                    className="absolute left-1 top-0.5 font-mono text-[10px] font-bold pointer-events-none opacity-75"
+                    style={{ color: isLight ? themeColors.dark : themeColors.light }}
+                  >
+                    {rank}
+                  </span>
+                )}
+                {showCoordinates && rIdx === 7 && (
+                  <span
+                    className="absolute bottom-0.5 right-1 font-mono text-[10px] font-bold pointer-events-none opacity-75"
+                    style={{ color: isLight ? themeColors.dark : themeColors.light }}
+                  >
+                    {file}
+                  </span>
+                )}
+
+                {/* Legal Move Indicator */}
+                {isLegalDest && showLegalMoves && (
+                  <div
+                    className={`absolute rounded-full pointer-events-none ${
+                      piece ? 'inset-0 border-4 border-teal-400/60' : 'h-3.5 w-3.5 bg-teal-400/60'
+                    }`}
                   />
-                ))}
-              </React.Fragment>
+                )}
+
+                {/* Piece */}
+                {piece && (
+                  <div className="z-10 flex h-full w-full items-center justify-center p-1 drop-shadow-md">
+                    <ChessPieceSvg color={piece.color} type={piece.type} className="h-4/5 w-4/5" />
+                  </div>
+                )}
+              </div>
             );
-          });
-        })}
+          })
+        )}
       </div>
 
-      {/* Move Classification Badge Overlay on destination square */}
+      {/* Move Classification Badge */}
       {badgePos && (
         <div
-          className="pointer-events-none absolute z-30 flex h-5 min-w-5 items-center justify-center rounded-full px-1 font-mono text-[10px] font-bold shadow-md transition-transform duration-200"
+          className="pointer-events-none absolute z-30 flex h-5 min-w-5 items-center justify-center rounded-full px-1 font-mono text-[10px] font-bold shadow-md"
           style={{
             left: `calc(${badgePos.leftPct}% + 2.8%)`,
             top: `calc(${badgePos.topPct}% - 5.4%)`,
@@ -572,17 +255,13 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
             backgroundColor: '#111318',
             color: badgePos.meta.color,
             border: `1.5px solid ${badgePos.meta.color}`,
-            boxShadow:
-              badgePos.classification === 'brilliant'
-                ? '0 0 12px rgba(45, 212, 191, 0.55)'
-                : '0 2px 6px rgba(0, 0, 0, 0.5)',
           }}
         >
           <ClassificationIcon classification={badgePos.classification} iconClassName="h-2.5 w-2.5" />
         </div>
       )}
 
-      {/* Promotion Picker Modal */}
+      {/* Promotion Modal */}
       {pendingPromotion && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-[2px]">
           <div className="rounded-lg border border-white/15 bg-[#151820] p-4 shadow-2xl">
@@ -590,39 +269,24 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
               Choose Promotion Piece
             </div>
             <div className="flex items-center gap-2">
-              {(
-                [
-                  { code: 'q', label: 'Queen' },
-                  { code: 'r', label: 'Rook' },
-                  { code: 'b', label: 'Bishop' },
-                  { code: 'n', label: 'Knight' },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.code}
-                  type="button"
-                  onClick={() => handleSelectPromotion(item.code)}
-                  className="flex h-16 w-14 flex-col items-center justify-center gap-1 rounded-md border border-white/10 bg-[#1C2029] text-zinc-100 transition-colors hover:border-teal-400/50 hover:bg-teal-500/15"
-                >
-                  <ChessPieceSvg color={pendingPromotion.color} type={item.code} className="h-7 w-7" />
-                  <span className="text-[10px] font-medium text-zinc-400">{item.label}</span>
-                </button>
-              ))}
+              {(['q', 'r', 'b', 'n'] as const).map((code) => {
+                const names: Record<string, string> = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => handleSelectPromotion(code)}
+                    className="flex h-16 w-14 flex-col items-center justify-center gap-1 rounded-md border border-white/10 bg-[#1C2029] text-zinc-100 hover:border-teal-400/50 hover:bg-teal-500/15"
+                  >
+                    <ChessPieceSvg color={pendingPromotion.color} type={code} className="h-7 w-7" />
+                    <span className="text-[10px] font-medium text-zinc-400">{names[code]}</span>
+                  </button>
+                );
+              })}
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setPendingPromotion(null);
-                syncBoardRef.current();
-              }}
-              className="mt-3 w-full rounded py-1 text-xs text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
-            >
-              Cancel
-            </button>
           </div>
         </div>
       )}
     </div>
   );
 };
-

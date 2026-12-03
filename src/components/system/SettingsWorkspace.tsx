@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Keyboard, Sliders, Volume2, Waves } from 'lucide-react';
+import { Keyboard, Lock, Sliders, Volume2, Waves } from 'lucide-react';
 import type {
   AnimationSpeedId,
   BoardThemeId,
@@ -8,6 +8,8 @@ import type {
   RippleAccentId,
   StudioSettings,
 } from '../../types/chess';
+import { COSMETIC_CATALOG } from '../../data/cosmetics';
+import { useAuth } from '../../context/AuthContext';
 import { ChessBoardStage } from '../board/ChessBoardStage';
 import { playChessSound } from '../../utils/sound';
 
@@ -16,21 +18,9 @@ interface SettingsWorkspaceProps {
   onUpdateSettings: (updates: Partial<StudioSettings>) => void;
 }
 
-const BOARD_THEMES: Array<{ id: BoardThemeId; name: string; light: string; dark: string }> = [
-  { id: 'slate', name: 'Studio Slate', light: '#b6c0cc', dark: '#637385' },
-  { id: 'tournament', name: 'Tournament Green', light: '#eeeed2', dark: '#769656' },
-  { id: 'walnut', name: 'Classic Walnut', light: '#e8d0b0', dark: '#a67853' },
-  { id: 'emerald', name: 'Tournament Felt', light: '#d7e2d9', dark: '#4b7462' },
-  { id: 'rosewood', name: 'Deep Rosewood', light: '#e6d2c0', dark: '#8b4c42' },
-  { id: 'midnight', name: 'Midnight Blue', light: '#899bb2', dark: '#334358' },
-  { id: 'obsidian', name: 'Obsidian Gray', light: '#525866', dark: '#282c35' },
-];
-
-const PIECE_THEMES: Array<{ id: PieceThemeId; name: string }> = [
-  { id: 'cburnett', name: 'Cburnett Classic' },
-  { id: 'ivory-onyx', name: 'Ivory & Onyx' },
-  { id: 'studio-mono', name: 'Monochrome Slate' },
-];
+const BOARD_THEMES = COSMETIC_CATALOG.filter((c) => c.category === 'board');
+const PIECE_THEMES = COSMETIC_CATALOG.filter((c) => c.category === 'piece');
+const HIGHLIGHT_THEMES = COSMETIC_CATALOG.filter((c) => c.category === 'highlight');
 
 const INPUT_MODES: Array<{ id: MoveInputMode; label: string }> = [
   { id: 'both', label: 'Drag & Click' },
@@ -49,12 +39,35 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   settings,
   onUpdateSettings,
 }) => {
+  const { user, updateCosmetics } = useAuth();
   const [previewKey, setPreviewKey] = useState(0);
   const [previewSq, setPreviewSq] = useState<[string, string]>(['e2', 'e4']);
 
   const triggerRipplePreview = () => {
     setPreviewSq((prev) => (prev[1] === 'e4' ? ['g1', 'f3'] : ['e2', 'e4']));
     setPreviewKey((k) => k + 1);
+  };
+
+  const isOwned = (catalogKey: string, isFree: boolean) => {
+    if (!user) return isFree;
+    if (user.role === 'owner' && user.infiniteUnlock) return true;
+    return user.unlockedItems.includes(catalogKey);
+  };
+
+  const equipBoard = (id: BoardThemeId) => {
+    onUpdateSettings({ boardTheme: id });
+    if (user) void updateCosmetics({ equippedBoard: id });
+  };
+
+  const equipPiece = (id: PieceThemeId) => {
+    onUpdateSettings({ pieceTheme: id });
+    if (user) void updateCosmetics({ equippedPiece: id });
+  };
+
+  const equipHighlight = (id: RippleAccentId) => {
+    onUpdateSettings({ rippleAccent: id });
+    if (user) void updateCosmetics({ equippedHighlight: id });
+    triggerRipplePreview();
   };
 
   return (
@@ -72,33 +85,42 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
           <div className="lg:col-span-2 space-y-5">
             {/* Board & Piece Appearance */}
             <section className="rounded-md border border-white/[0.08] bg-[#111318] p-4 space-y-4">
-              <h2 className="font-display text-sm font-semibold text-zinc-100">
-                Board &amp; Piece Appearance
-              </h2>
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-sm font-semibold text-zinc-100">
+                  Board &amp; Piece Appearance
+                </h2>
+                <span className="text-[11px] text-zinc-500">Visit Themes &amp; Locker for event skins</span>
+              </div>
 
               <div className="space-y-2">
                 <div className="text-xs text-zinc-400">Board Theme</div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {BOARD_THEMES.map((t) => {
-                    const active = settings.boardTheme === t.id;
+                    const boardId = t.id as BoardThemeId;
+                    const active = settings.boardTheme === boardId;
+                    const unlocked = isOwned(t.catalogKey, t.availability === 'free');
                     return (
                       <button
                         key={t.id}
                         type="button"
-                        onClick={() => onUpdateSettings({ boardTheme: t.id })}
+                        disabled={!unlocked}
+                        onClick={() => equipBoard(boardId)}
                         className={`flex items-center gap-2.5 rounded-md border p-2 text-left text-xs transition-colors ${
                           active
-                            ? 'border-teal-400/50 bg-teal-500/12 text-zinc-100'
-                            : 'border-white/[0.08] bg-[#0D0F14] text-zinc-300 hover:border-white/20'
+                            ? 'border-emerald-400/50 bg-emerald-500/12 text-zinc-100'
+                            : unlocked
+                              ? 'border-white/[0.08] bg-[#0D0F14] text-zinc-300 hover:border-white/20'
+                              : 'border-white/[0.05] bg-[#0A0B0E] text-zinc-600 cursor-not-allowed'
                         }`}
                       >
                         <span className="grid h-6 w-6 shrink-0 grid-cols-2 overflow-hidden rounded-sm border border-white/15">
-                          <span style={{ backgroundColor: t.light }} />
-                          <span style={{ backgroundColor: t.dark }} />
-                          <span style={{ backgroundColor: t.dark }} />
-                          <span style={{ backgroundColor: t.light }} />
+                          <span style={{ backgroundColor: t.previewLight }} />
+                          <span style={{ backgroundColor: t.previewDark }} />
+                          <span style={{ backgroundColor: t.previewDark }} />
+                          <span style={{ backgroundColor: t.previewLight }} />
                         </span>
-                        <span className="truncate">{t.name}</span>
+                        <span className="min-w-0 flex-1 truncate">{t.name}</span>
+                        {!unlocked && <Lock className="h-3 w-3 shrink-0 text-zinc-600" />}
                       </button>
                     );
                   })}
@@ -108,20 +130,23 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               <div className="space-y-2">
                 <div className="text-xs text-zinc-400">Piece Theme</div>
                 <div className="flex flex-wrap gap-2">
-                  {PIECE_THEMES.map((pt) => (
-                    <button
-                      key={pt.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ pieceTheme: pt.id })}
-                      className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
-                        settings.pieceTheme === pt.id
-                          ? 'border-teal-400/50 bg-teal-500/12 text-teal-200'
-                          : 'border-white/[0.08] bg-[#0D0F14] text-zinc-300 hover:border-white/20'
-                      }`}
-                    >
-                      {pt.name}
-                    </button>
-                  ))}
+                  {PIECE_THEMES.map((pt) => {
+                    const pieceId = pt.id as PieceThemeId;
+                    return (
+                      <button
+                        key={pt.id}
+                        type="button"
+                        onClick={() => equipPiece(pieceId)}
+                        className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                          settings.pieceTheme === pieceId
+                            ? 'border-emerald-400/50 bg-emerald-500/12 text-emerald-200'
+                            : 'border-white/[0.08] bg-[#0D0F14] text-zinc-300 hover:border-white/20'
+                        }`}
+                      >
+                        {pt.name}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </section>
@@ -247,29 +272,34 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                 />
               </div>
 
-              <div className="flex items-center justify-between p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 p-4">
                 <div>
                   <div className="text-xs font-semibold text-zinc-100">Ripple Accent Tone</div>
-                  <div className="text-[11px] text-zinc-400">Color of expanding concentric rings</div>
+                  <div className="text-[11px] text-zinc-400">Color &amp; style of expanding move trails</div>
                 </div>
-                <div className="flex gap-1.5">
-                  {(['teal', 'amber', 'ice'] as RippleAccentId[]).map((acc) => (
-                    <button
-                      key={acc}
-                      type="button"
-                      onClick={() => {
-                        onUpdateSettings({ rippleAccent: acc });
-                        triggerRipplePreview();
-                      }}
-                      className={`rounded border px-2.5 py-1 text-xs capitalize ${
-                        settings.rippleAccent === acc
-                          ? 'border-teal-400/50 bg-teal-500/15 text-zinc-100'
-                          : 'border-white/10 bg-[#0D0F14] text-zinc-400'
-                      }`}
-                    >
-                      {acc}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap gap-1.5">
+                  {HIGHLIGHT_THEMES.map((hl) => {
+                    const hlId = hl.id as RippleAccentId;
+                    const unlocked = isOwned(hl.catalogKey, hl.availability === 'free');
+                    return (
+                      <button
+                        key={hl.id}
+                        type="button"
+                        disabled={!unlocked}
+                        onClick={() => equipHighlight(hlId)}
+                        className={`flex items-center gap-1 rounded border px-2.5 py-1 text-xs ${
+                          settings.rippleAccent === hlId
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-zinc-100'
+                            : unlocked
+                              ? 'border-white/10 bg-[#0D0F14] text-zinc-300 hover:border-white/20'
+                              : 'border-white/[0.05] bg-[#0A0B0E] text-zinc-600 cursor-not-allowed'
+                        }`}
+                      >
+                        <span>{hl.name}</span>
+                        {!unlocked && <Lock className="h-3 w-3 text-zinc-600" />}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
