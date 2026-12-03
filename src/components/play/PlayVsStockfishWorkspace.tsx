@@ -49,6 +49,7 @@ import { EvalBar } from '../board/EvalBar';
 import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { BoardEditorModal } from '../board/BoardEditorModal';
 import { BoardThemeQuickButton } from '../board/BoardThemePopover';
+import { useAuth } from '../../context/AuthContext';
 
 interface PlayVsStockfishWorkspaceProps {
   settings: StudioSettings;
@@ -228,6 +229,7 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
   onOpenInReview,
   onSaveToLibrary,
 }) => {
+  const { user, recordLocalGameResult } = useAuth();
   // Config state
   const [eloMode, setEloMode] = useState<'numeric' | 'max'>('numeric');
   const [eloValue, setEloValue] = useState<number>(1500);
@@ -409,16 +411,23 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
     onConsumePendingFen?.();
   }, [pendingFen, onConsumePendingFen, clearTimersAndStopEngine, timeMode, baseMinutes, useTimeOdds, engineBaseMinutes]);
 
-  // Update session W/D/L whenever game transitions to ended
+  // Update session W/D/L and server users.json ELO whenever game transitions to ended
   useEffect(() => {
     if (gameStatus !== 'ended' || resultRecordedRef.current || gameResult === '*') return;
     resultRecordedRef.current = true;
+    const isDraw = gameResult === '1/2-1/2';
+    const playerWon = (gameResult === '1-0' && playerColor === 'w') || (gameResult === '0-1' && playerColor === 'b');
     setSessionScore((prev) => {
-      if (gameResult === '1/2-1/2') return { ...prev, draws: prev.draws + 1 };
-      const playerWon = (gameResult === '1-0' && playerColor === 'w') || (gameResult === '0-1' && playerColor === 'b');
+      if (isDraw) return { ...prev, draws: prev.draws + 1 };
       return playerWon ? { ...prev, wins: prev.wins + 1 } : { ...prev, losses: prev.losses + 1 };
     });
-  }, [gameStatus, gameResult, playerColor]);
+
+    if (user && moves.length >= 2 && startFen === INITIAL_FEN && materialOdds === 'none') {
+      const outcome: 'win' | 'loss' | 'draw' = isDraw ? 'draw' : playerWon ? 'win' : 'loss';
+      const oppElo = effectiveElo === 'max' ? 3200 : Number(effectiveElo) || 1500;
+      void recordLocalGameResult(outcome, oppElo).catch(() => {});
+    }
+  }, [gameStatus, gameResult, playerColor, user, moves.length, startFen, materialOdds, effectiveElo, recordLocalGameResult]);
 
   // Evaluate natural chess game-over conditions
   const checkAndHandleGameOver = useCallback(
@@ -983,11 +992,12 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
 
   const buildCurrentTree = useCallback((): MoveTree => {
     const eloLabel = effectiveElo === 'max' ? 'Max' : String(effectiveElo);
+    const humanLabel = user ? user.username : 'Player';
     let tree = createTreeFromFen(startFen, {
       Event: `Play vs Stockfish (${eloLabel})`,
       Site: 'Chess Studio',
-      White: playerColor === 'w' ? 'Player' : `Stockfish 19 (${eloLabel})`,
-      Black: playerColor === 'b' ? 'Player' : `Stockfish 19 (${eloLabel})`,
+      White: playerColor === 'w' ? humanLabel : `Stockfish 19 (${eloLabel})`,
+      Black: playerColor === 'b' ? humanLabel : `Stockfish 19 (${eloLabel})`,
       Result: gameResult,
       ECO: detectedOpening.eco,
       Opening: forcedOpeningTitle !== 'Standard Starting Position' ? forcedOpeningTitle : detectedOpening.name,
@@ -1001,7 +1011,7 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
       cursorId = added.node.id;
     }
     return tree;
-  }, [startFen, effectiveElo, playerColor, gameResult, detectedOpening, forcedOpeningTitle, timeControlLabel, moves]);
+  }, [startFen, effectiveElo, user, playerColor, gameResult, detectedOpening, forcedOpeningTitle, timeControlLabel, moves]);
 
   const currentPgn = useMemo(() => exportTreeToPgn(buildCurrentTree()), [buildCurrentTree]);
 
@@ -1174,6 +1184,9 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
           ? Math.abs(material.whiteAdvantage)
           : 0;
 
+    const userDisplayName = user ? user.username : 'You (Guest)';
+    const userRating = user ? user.rating : null;
+
     return (
       <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#111319] px-2.5 py-1">
         <div className="flex min-w-0 items-center gap-2">
@@ -1184,7 +1197,7 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
           />
           {isEngineSeat ? <Bot className="h-3.5 w-3.5 shrink-0 text-teal-400" /> : null}
           <span className="truncate font-display text-xs font-semibold text-zinc-100">
-            {isEngineSeat ? `Stockfish 19 · ${eloLabel}` : 'You'}
+            {isEngineSeat ? `Stockfish 19 · ${eloLabel}` : userDisplayName}
           </span>
           {capturedList.length > 0 && (
             <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[11px] text-zinc-400">
@@ -1216,6 +1229,11 @@ export const PlayVsStockfishWorkspace: React.FC<PlayVsStockfishWorkspaceProps> =
           {showOpeningChip && (
             <span className="hidden sm:inline font-mono text-[10px] text-zinc-500">
               {timeControlLabel}
+            </span>
+          )}
+          {!isEngineSeat && userRating !== null && (
+            <span className="rounded border border-teal-400/25 bg-teal-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-teal-300 tabular-nums">
+              {userRating}
             </span>
           )}
           <div

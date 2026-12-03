@@ -73,6 +73,7 @@ import { Online1v1Workspace } from './components/online/Online1v1Workspace';
 import { EngineManagerWorkspace } from './components/system/EngineManagerWorkspace';
 import { DatabaseManagerWorkspace } from './components/system/DatabaseManagerWorkspace';
 import { SettingsWorkspace } from './components/system/SettingsWorkspace';
+import { AuthModal } from './components/auth/AuthModal';
 
 function createAnalysisTab(indexNum: number, engineConfig: EngineConfig, title?: string): WorkspaceTab {
   const tree = createTreeFromFen(INITIAL_FEN);
@@ -940,6 +941,7 @@ export default function App() {
           )}
         </div>
       </div>
+      <AuthModal />
     </div>
   );
 }

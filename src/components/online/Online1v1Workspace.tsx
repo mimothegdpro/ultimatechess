@@ -45,6 +45,7 @@ import { ChessBoardStage } from '../board/ChessBoardStage';
 import { ChessPieceSvg } from '../board/ChessPieceSvg';
 import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { BoardThemeQuickButton } from '../board/BoardThemePopover';
+import { useAuth } from '../../context/AuthContext';
 
 interface Online1v1WorkspaceProps {
   settings: StudioSettings;
@@ -97,8 +98,8 @@ interface OnlineRoomSnapshot {
   blackMs: number | null;
   clockActive: boolean;
   serverNow: number;
-  white: { name: string; joined: boolean; connected: boolean; score?: number };
-  black: { name: string; joined: boolean; connected: boolean; score?: number };
+  white: { name: string; rating?: number | null; joined: boolean; connected: boolean; score?: number };
+  black: { name: string; rating?: number | null; joined: boolean; connected: boolean; score?: number };
   drawOfferBy: SeatColor | null;
   takebackOfferBy?: SeatColor | null;
   rematchVotes: { w: boolean; b: boolean };
@@ -249,6 +250,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   onOpenInReview,
   onSaveToLibrary,
 }) => {
+  const { user, authToken, openAuthModal, refreshAccount } = useAuth();
   const [arenaMode, setArenaMode] = useState<'online' | 'local'>('online');
   const [lobbyTab, setLobbyTab] = useState<'quick' | 'browse' | 'custom'>('quick');
   const [focusExpanded, setFocusExpanded] = useState(false);
@@ -311,6 +313,14 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   const reconnectTimerRef = useRef<number | null>(null);
   const prevMovesCountRef = useRef<number>(0);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const recordedMatchKeyRef = useRef<string | null>(null);
+
+  // Sync lobby player name from authenticated account
+  useEffect(() => {
+    if (user?.username) {
+      setPlayerName(user.username);
+    }
+  }, [user?.username]);
 
   // Local Pass & Play state
   const [localFen, setLocalFen] = useState<string>(INITIAL_FEN);
@@ -405,6 +415,19 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     if (session?.seat === 'w') setOnlineOrientation('white');
     else if (session?.seat === 'b') setOnlineOrientation('black');
   }, [session?.seat, session?.code]);
+
+  // Refresh account rating/W/L/D from server when a live online match finishes
+  useEffect(() => {
+    if (!room || !session || !user) return;
+    if (session.seat !== 'w' && session.seat !== 'b') return;
+    if (room.status !== 'ended' || room.result === '*') return;
+
+    const matchKey = `${room.code}_${room.moves.length}_${room.result}_${session.seat}_${room.white.score ?? 0}_${room.black.score ?? 0}`;
+    if (recordedMatchKeyRef.current === matchKey) return;
+    recordedMatchKeyRef.current = matchKey;
+
+    void refreshAccount();
+  }, [room, session, user, refreshAccount]);
 
   useEffect(() => {
     if (!confirmingResign) return;
@@ -679,6 +702,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
           type: 'queue:join',
           tcId: targetTc,
           playerName: playerName.trim() || 'Challenger',
+          authToken: authToken || undefined,
         })
       );
       setInQueueTc(targetTc);
@@ -700,9 +724,12 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
         }
       }
 
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
       const res = await fetch('/api/online/rooms', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           playerName: playerName.trim() || 'Player 1',
           colorChoice,
@@ -751,9 +778,12 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     setLobbyBusy(true);
     setLobbyError(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
       const res = await fetch(`/api/online/rooms/${encodeURIComponent(cleanCode)}/join`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           playerName: playerName.trim() || 'Challenger',
           existingToken: session?.code === cleanCode ? session.playerToken : undefined,
@@ -1100,6 +1130,14 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
           ? Math.abs(material.whiteAdvantage)
           : 0;
 
+    const seatRating = isOnline
+      ? seatColor === 'w'
+        ? room.white.rating
+        : room.black.rating
+      : null;
+    const effectiveRating =
+      seatRating ?? (isYou && user ? user.rating : null);
+
     return (
       <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#111319] px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -1141,6 +1179,11 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
 
         <div className="flex items-center gap-2 shrink-0">
           {isTurn && <span className="font-mono text-[11px] text-teal-300">Turn</span>}
+          {effectiveRating !== null && effectiveRating !== undefined && (
+            <span className="rounded border border-teal-400/25 bg-teal-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-teal-300 tabular-nums">
+              {effectiveRating}
+            </span>
+          )}
           {isOnline && room.timeControl.mode === 'clock' && (
             <div
               className={`rounded px-2 py-0.5 font-mono text-xs font-semibold tabular-nums ${
@@ -1575,6 +1618,38 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                         {lobbyFeed.lobbyOnline} in lobby · {lobbyFeed.rooms.length} open tables · {lobbyFeed.totalQueued} searching
                       </span>
                     </span>
+                  </div>
+
+                  {/* Account Status / Quick Login or Guest Strip */}
+                  <div className="flex items-center justify-between gap-2 rounded border border-white/[0.07] bg-[#0A0B0E] px-2.5 py-1.5 text-[11px]">
+                    {user ? (
+                      <>
+                        <span className="truncate text-zinc-300">
+                          Rated: <span className="font-semibold text-zinc-100">{user.username}</span>
+                          <span className="ml-1.5 font-mono font-semibold text-teal-300 tabular-nums">
+                            {user.rating}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openAuthModal('login')}
+                          className="shrink-0 font-medium text-teal-300 hover:text-teal-200"
+                        >
+                          Account
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-zinc-400">Playing as Guest (unrated)</span>
+                        <button
+                          type="button"
+                          onClick={() => openAuthModal('login')}
+                          className="shrink-0 rounded bg-teal-500/15 border border-teal-400/30 px-2 py-0.5 text-[10px] font-semibold text-teal-200 hover:bg-teal-500/25"
+                        >
+                          Login / Register
+                        </button>
+                      </>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">

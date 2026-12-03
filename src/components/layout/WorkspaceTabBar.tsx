@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Plus, X, RotateCcw, Edit2, Check, MessageSquare, Menu, Volume2, VolumeX } from 'lucide-react';
+import { Plus, X, RotateCcw, Edit2, Check, MessageSquare, Menu, Volume2, VolumeX, User as UserIcon, LogIn } from 'lucide-react';
 import type { ClosedTabEntry, WorkspaceTab } from '../../types/chess';
+import { useAuth } from '../../context/AuthContext';
 
 interface WorkspaceTabBarProps {
   tabs: WorkspaceTab[];
@@ -33,6 +34,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
   onToggleHelper,
   onToggleSound,
 }) => {
+  const { user, openAuthModal } = useAuth();
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [showReopenMenu, setShowReopenMenu] = useState(false);
@@ -187,8 +189,35 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
         )}
       </div>
 
-      {/* Persistent Right Actions: Sound Mute + Chess Helper Drawer */}
+      {/* Persistent Right Actions: Account + Sound Mute + Chess Helper Drawer */}
       <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => openAuthModal('login')}
+          title={user ? 'View account stats & rating' : 'Login, register, or continue as guest'}
+          className={`flex h-7 sm:h-8 items-center gap-1.5 rounded-md border px-2 sm:px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            user
+              ? 'border-teal-400/30 bg-teal-500/10 text-teal-100 hover:border-teal-400/50'
+              : 'border-white/10 bg-[#161922] text-zinc-200 hover:border-white/20 hover:bg-[#1C202B]'
+          }`}
+        >
+          {user ? (
+            <>
+              <UserIcon className="h-3.5 w-3.5 text-teal-400" />
+              <span className="hidden sm:inline max-w-[110px] truncate">
+                {user.username}
+              </span>
+              <span className="font-mono text-[11px] font-semibold text-teal-300 tabular-nums">
+                {user.rating}
+              </span>
+            </>
+          ) : (
+            <>
+              <LogIn className="h-3.5 w-3.5 text-teal-400" />
+              <span className="hidden sm:inline">Login</span>
+            </>
+          )}
+        </button>
         <button
           type="button"
           onClick={onToggleSound}

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { Chess } from 'chess.js';
 import { WebSocketServer, WebSocket } from 'ws';
+import bcrypt from 'bcryptjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -83,6 +84,179 @@ function sanitizeShortString(val: unknown, maxLen: number): string {
   return val.slice(0, maxLen).trim();
 }
 
+function sanitizePlayerRating(val: unknown): number | null {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  if (rounded < 100 || rounded > 4000) return null;
+  return rounded;
+}
+
+// ============================================================================
+// SERVER-SIDE USER ACCOUNTS & STATS (users.json + bcryptjs + HMAC Bearer)
+// ============================================================================
+interface StoredUserAccount {
+  id: string;
+  username: string;
+  usernameLower: string;
+  passwordHash: string;
+  rating: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface PublicUserAccount {
+  id: string;
+  username: string;
+  rating: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const USERS_FILE_PATH = path.resolve(__dirname, 'users.json');
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const USERNAME_PATTERN = /^[a-zA-Z0-9 _\-.]{2,24}$/;
+
+const usersById = new Map<string, StoredUserAccount>();
+const usersByLower = new Map<string, StoredUserAccount>();
+let usersWriteChain: Promise<void> = Promise.resolve();
+
+function toPublicUser(u: StoredUserAccount): PublicUserAccount {
+  return {
+    id: u.id,
+    username: u.username,
+    rating: u.rating,
+    wins: u.wins,
+    losses: u.losses,
+    draws: u.draws,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  };
+}
+
+function loadUsersFromDisk(): void {
+  try {
+    if (!fs.existsSync(USERS_FILE_PATH)) return;
+    const raw = fs.readFileSync(USERS_FILE_PATH, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { users?: unknown }).users)
+        ? (parsed as { users: unknown[] }).users
+        : [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const u = item as Partial<StoredUserAccount>;
+      if (
+        typeof u.id !== 'string' ||
+        typeof u.username !== 'string' ||
+        typeof u.passwordHash !== 'string'
+      ) {
+        continue;
+      }
+      const normalized: StoredUserAccount = {
+        id: u.id,
+        username: u.username.slice(0, 24),
+        usernameLower: u.username.toLowerCase(),
+        passwordHash: u.passwordHash,
+        rating: typeof u.rating === 'number' && Number.isFinite(u.rating) ? u.rating : 1200,
+        wins: typeof u.wins === 'number' && Number.isFinite(u.wins) ? Math.max(0, u.wins) : 0,
+        losses: typeof u.losses === 'number' && Number.isFinite(u.losses) ? Math.max(0, u.losses) : 0,
+        draws: typeof u.draws === 'number' && Number.isFinite(u.draws) ? Math.max(0, u.draws) : 0,
+        createdAt: typeof u.createdAt === 'number' ? u.createdAt : Date.now(),
+        updatedAt: typeof u.updatedAt === 'number' ? u.updatedAt : Date.now(),
+      };
+      usersById.set(normalized.id, normalized);
+      usersByLower.set(normalized.usernameLower, normalized);
+    }
+  } catch (err) {
+    console.error('Failed to load users.json:', err instanceof Error ? err.message : err);
+  }
+}
+
+function persistUsersToDisk(): Promise<void> {
+  const snapshot = JSON.stringify({ users: Array.from(usersById.values()) }, null, 2);
+  const tmpPath = `${USERS_FILE_PATH}.tmp`;
+  usersWriteChain = usersWriteChain
+    .then(async () => {
+      await fs.promises.writeFile(tmpPath, snapshot, 'utf8');
+      await fs.promises.rename(tmpPath, USERS_FILE_PATH);
+    })
+    .catch((err) => {
+      console.error('Failed to write users.json:', err instanceof Error ? err.message : err);
+    });
+  return usersWriteChain;
+}
+
+function signSessionToken(user: StoredUserAccount): string {
+  const payloadObj = {
+    uid: user.id,
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(rawToken: unknown): StoredUserAccount | null {
+  if (typeof rawToken !== 'string') return null;
+  const parts = rawToken.trim().split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sigB64, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      uid?: unknown;
+      exp?: unknown;
+    };
+    if (typeof decoded.uid !== 'string' || typeof decoded.exp !== 'number') return null;
+    if (decoded.exp < Date.now()) return null;
+    return usersById.get(decoded.uid) || null;
+  } catch {
+    return null;
+  }
+}
+
+function getAuthenticatedUser(req: Request): StoredUserAccount | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  return verifySessionToken(authHeader.slice(7));
+}
+
+function computeNewElo(playerRating: number, opponentRating: number, score: 1 | 0.5 | 0): number {
+  const expected = 1 / (1 + Math.pow(10, (opponentRating - playerRating) / 400));
+  const rawDelta = Math.round(32 * (score - expected));
+  const clampedDelta = Math.max(-64, Math.min(64, rawDelta));
+  return Math.max(100, Math.min(4000, playerRating + clampedDelta));
+}
+
+loadUsersFromDisk();
+
 // ============================================================================
 // SERVER-AUTHORITATIVE 1v1 ONLINE CHESS ROOMS (WebSocket + REST)
 // ============================================================================
@@ -131,6 +305,10 @@ interface OnlineRoom {
   lastTickAt: number;
   whiteName: string;
   blackName: string;
+  whiteUserId: string | null;
+  blackUserId: string | null;
+  whiteRating: number | null;
+  blackRating: number | null;
   whiteToken: string | null;
   blackToken: string | null;
   hostToken: string | null;
@@ -178,6 +356,38 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
     room.hostScore += 0.5;
     room.guestScore += 0.5;
   }
+
+  // Update persisted users.json ELO and W/L/D stats for signed-in players
+  const whiteUser = room.whiteUserId ? usersById.get(room.whiteUserId) || null : null;
+  const blackUser = room.blackUserId ? usersById.get(room.blackUserId) || null : null;
+  const sameAccount = Boolean(whiteUser && blackUser && whiteUser.id === blackUser.id);
+  if (!sameAccount && (whiteUser || blackUser)) {
+    const wPreRating = whiteUser ? whiteUser.rating : 1200;
+    const bPreRating = blackUser ? blackUser.rating : 1200;
+    const now = Date.now();
+
+    if (whiteUser) {
+      const score: 1 | 0.5 | 0 = room.result === '1-0' ? 1 : room.result === '1/2-1/2' ? 0.5 : 0;
+      whiteUser.rating = computeNewElo(wPreRating, bPreRating, score);
+      if (score === 1) whiteUser.wins += 1;
+      else if (score === 0) whiteUser.losses += 1;
+      else whiteUser.draws += 1;
+      whiteUser.updatedAt = now;
+      room.whiteRating = whiteUser.rating;
+    }
+
+    if (blackUser) {
+      const score: 1 | 0.5 | 0 = room.result === '0-1' ? 1 : room.result === '1/2-1/2' ? 0.5 : 0;
+      blackUser.rating = computeNewElo(bPreRating, wPreRating, score);
+      if (score === 1) blackUser.wins += 1;
+      else if (score === 0) blackUser.losses += 1;
+      else blackUser.draws += 1;
+      blackUser.updatedAt = now;
+      room.blackRating = blackUser.rating;
+    }
+
+    void persistUsersToDisk();
+  }
 }
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -188,6 +398,8 @@ interface LobbySubscriber {
   ws: WebSocket;
   queueTcId: string | null;
   playerName: string;
+  userId: string | null;
+  playerRating: number | null;
   joinedQueueAt: number;
 }
 const lobbyClients = new Map<WebSocket, LobbySubscriber>();
@@ -295,12 +507,14 @@ function serializeRoomSnapshot(room: OnlineRoom) {
     serverNow: Date.now(),
     white: {
       name: room.whiteName,
+      rating: room.whiteRating,
       joined: Boolean(room.whiteToken),
       connected: room.whiteConnected,
       score: whiteScore,
     },
     black: {
       name: room.blackName,
+      rating: room.blackRating,
       joined: Boolean(room.blackToken),
       connected: room.blackConnected,
       score: blackScore,
@@ -422,6 +636,160 @@ async function startServer() {
       ok: true,
       geminiConfigured: Boolean(key && key !== 'MY_GEMINI_API_KEY'),
     });
+  });
+
+  // ============================================================================
+  // USER AUTHENTICATION & STATS ROUTES (users.json + bcryptjs)
+  // ============================================================================
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { username?: unknown; password?: unknown };
+    const username = sanitizeShortString(body.username, 24).replace(/\s+/g, ' ');
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!USERNAME_PATTERN.test(username)) {
+      res.status(400).json({
+        error: 'Username must be 2-24 characters using letters, numbers, spaces, ., _, or -.',
+      });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    const lower = username.toLowerCase();
+    if (usersByLower.has(lower)) {
+      res.status(409).json({ error: 'That username is already taken.' });
+      return;
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    if (usersByLower.has(lower)) {
+      res.status(409).json({ error: 'That username is already taken.' });
+      return;
+    }
+
+    const now = Date.now();
+    const user: StoredUserAccount = {
+      id: `usr_${crypto.randomBytes(12).toString('hex')}`,
+      username,
+      usernameLower: lower,
+      passwordHash,
+      rating: 1200,
+      wins: 0,
+      losses: 0,
+      draws: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    usersById.set(user.id, user);
+    usersByLower.set(user.usernameLower, user);
+    await persistUsersToDisk();
+
+    res.status(201).json({
+      token: signSessionToken(user),
+      user: toPublicUser(user),
+    });
+  });
+
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { username?: unknown; password?: unknown };
+    const username = sanitizeShortString(body.username, 24).replace(/\s+/g, ' ');
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!username || !password || password.length > 128) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+
+    const user = usersByLower.get(username.toLowerCase());
+    if (!user) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    const match = await bcrypt.compare(password, user.passwordHash);
+    if (!match) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    res.json({
+      token: signSessionToken(user),
+      user: toPublicUser(user),
+    });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Not authenticated.' });
+      return;
+    }
+    res.json({ user: toPublicUser(user) });
+  });
+
+  app.patch('/api/auth/username', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { username?: unknown };
+    const nextUsername = sanitizeShortString(body.username, 24).replace(/\s+/g, ' ');
+    if (!USERNAME_PATTERN.test(nextUsername)) {
+      res.status(400).json({
+        error: 'Username must be 2-24 characters using letters, numbers, spaces, ., _, or -.',
+      });
+      return;
+    }
+
+    const nextLower = nextUsername.toLowerCase();
+    const existingOwner = usersByLower.get(nextLower);
+    if (existingOwner && existingOwner.id !== user.id) {
+      res.status(409).json({ error: 'That username is already taken.' });
+      return;
+    }
+
+    usersByLower.delete(user.usernameLower);
+    user.username = nextUsername;
+    user.usernameLower = nextLower;
+    user.updatedAt = Date.now();
+    usersByLower.set(user.usernameLower, user);
+    await persistUsersToDisk();
+
+    res.json({
+      token: signSessionToken(user),
+      user: toPublicUser(user),
+    });
+  });
+
+  app.post('/api/auth/record-game', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { outcome?: unknown; opponentRating?: unknown };
+    const outcome = body.outcome;
+    if (outcome !== 'win' && outcome !== 'loss' && outcome !== 'draw') {
+      res.status(400).json({ error: 'Invalid game outcome.' });
+      return;
+    }
+
+    const oppRating = sanitizePlayerRating(body.opponentRating) ?? 1500;
+    const score: 1 | 0.5 | 0 = outcome === 'win' ? 1 : outcome === 'draw' ? 0.5 : 0;
+    user.rating = computeNewElo(user.rating, oppRating, score);
+    if (outcome === 'win') user.wins += 1;
+    else if (outcome === 'loss') user.losses += 1;
+    else user.draws += 1;
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+
+    res.json({ user: toPublicUser(user) });
   });
 
   app.post('/api/chess-helper', async (req: Request, res: Response) => {
@@ -600,6 +968,7 @@ async function startServer() {
   app.post('/api/online/rooms', (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       playerName?: unknown;
+      playerRating?: unknown;
       colorChoice?: unknown;
       mode?: unknown;
       baseMinutes?: unknown;
@@ -623,7 +992,10 @@ async function startServer() {
       if (oldestKey) onlineRooms.delete(oldestKey);
     }
 
-    const playerName = sanitizeShortString(body.playerName, 24) || 'Player 1';
+    const authUser = getAuthenticatedUser(req);
+    const playerName = authUser ? authUser.username : sanitizeShortString(body.playerName, 24) || 'Player 1';
+    const playerRating = authUser ? authUser.rating : null;
+    const playerUserId = authUser ? authUser.id : null;
     const rawColor = body.colorChoice;
     const hostSeat: SeatColor =
       rawColor === 'black' ? 'b' : rawColor === 'white' ? 'w' : crypto.randomInt(0, 2) === 0 ? 'w' : 'b';
@@ -680,6 +1052,10 @@ async function startServer() {
       lastTickAt: now,
       whiteName: hostSeat === 'w' ? playerName : 'Waiting for opponent...',
       blackName: hostSeat === 'b' ? playerName : 'Waiting for opponent...',
+      whiteUserId: hostSeat === 'w' ? playerUserId : null,
+      blackUserId: hostSeat === 'b' ? playerUserId : null,
+      whiteRating: hostSeat === 'w' ? playerRating : null,
+      blackRating: hostSeat === 'b' ? playerRating : null,
       whiteToken: hostSeat === 'w' ? token : null,
       blackToken: hostSeat === 'b' ? token : null,
       hostToken: token,
@@ -720,7 +1096,10 @@ async function startServer() {
 
     const body = (req.body ?? {}) as { playerName?: unknown; existingToken?: unknown };
     const existingToken = typeof body.existingToken === 'string' ? body.existingToken.trim() : '';
-    const playerName = sanitizeShortString(body.playerName, 24) || 'Challenger';
+    const authUser = getAuthenticatedUser(req);
+    const playerName = authUser ? authUser.username : sanitizeShortString(body.playerName, 24) || 'Challenger';
+    const playerRating = authUser ? authUser.rating : null;
+    const playerUserId = authUser ? authUser.id : null;
 
     syncRoomClockAndCheckTimeout(room);
 
@@ -751,11 +1130,15 @@ async function startServer() {
       token = generateSeatToken();
       room.whiteToken = token;
       room.whiteName = playerName;
+      room.whiteUserId = playerUserId;
+      room.whiteRating = playerRating;
     } else if (!room.blackToken) {
       assignedSeat = 'b';
       token = generateSeatToken();
       room.blackToken = token;
       room.blackName = playerName;
+      room.blackUserId = playerUserId;
+      room.blackRating = playerRating;
     }
 
     if (assignedSeat !== 'spectator') {
@@ -850,6 +1233,8 @@ async function startServer() {
       ws,
       queueTcId: null,
       playerName: 'Player',
+      userId: null,
+      playerRating: null,
       joinedQueueAt: 0,
     };
     lobbyClients.set(ws, sub);
@@ -870,7 +1255,7 @@ async function startServer() {
     }, 25000);
 
     ws.on('message', (raw) => {
-      let msg: { type?: string; tcId?: unknown; playerName?: unknown };
+      let msg: { type?: string; tcId?: unknown; playerName?: unknown; authToken?: unknown };
       try {
         msg = JSON.parse(raw.toString()) as typeof msg;
       } catch {
@@ -880,7 +1265,10 @@ async function startServer() {
 
       if (msg.type === 'queue:join') {
         const tcId = typeof msg.tcId === 'string' && QUICK_MATCH_PRESETS[msg.tcId] ? msg.tcId : '5_0';
-        const pName = sanitizeShortString(msg.playerName, 24) || 'Challenger';
+        const authUser = verifySessionToken(msg.authToken);
+        const pName = authUser ? authUser.username : sanitizeShortString(msg.playerName, 24) || 'Challenger';
+        const pUserId = authUser ? authUser.id : null;
+        const pRating = authUser ? authUser.rating : null;
 
         // Look for another waiting opponent in the same time control
         let opponent: LobbySubscriber | null = null;
@@ -929,6 +1317,10 @@ async function startServer() {
             lastTickAt: now,
             whiteName: hostWhite ? opponent.playerName : pName,
             blackName: hostWhite ? pName : opponent.playerName,
+            whiteUserId: hostWhite ? opponent.userId : pUserId,
+            blackUserId: hostWhite ? pUserId : opponent.userId,
+            whiteRating: hostWhite ? opponent.playerRating : pRating,
+            blackRating: hostWhite ? pRating : opponent.playerRating,
             whiteToken: hostWhite ? oppToken : selfToken,
             blackToken: hostWhite ? selfToken : oppToken,
             hostToken: oppToken,
@@ -974,6 +1366,8 @@ async function startServer() {
         } else {
           sub.queueTcId = tcId;
           sub.playerName = pName;
+          sub.userId = pUserId;
+          sub.playerRating = pRating;
           sub.joinedQueueAt = Date.now();
           broadcastLobbyState();
         }
@@ -1293,14 +1687,20 @@ async function startServer() {
         if (room.rematchVotes.w && room.rematchVotes.b) {
           // Swap sides for a fair rematch
           const prevWhiteName = room.whiteName;
+          const prevWhiteUserId = room.whiteUserId;
+          const prevWhiteRating = room.whiteRating;
           const prevWhiteToken = room.whiteToken;
           const prevWhiteConn = room.whiteConnected;
 
           room.whiteName = room.blackName;
+          room.whiteUserId = room.blackUserId;
+          room.whiteRating = room.blackRating;
           room.whiteToken = room.blackToken;
           room.whiteConnected = room.blackConnected;
 
           room.blackName = prevWhiteName;
+          room.blackUserId = prevWhiteUserId;
+          room.blackRating = prevWhiteRating;
           room.blackToken = prevWhiteToken;
           room.blackConnected = prevWhiteConn;
 
