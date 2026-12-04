@@ -328,6 +328,16 @@ export const COSMETIC_CATALOG: CosmeticItem[] = [
     previewAccent: '#FBBF24',
   },
   {
+    id: 'tournament-champion',
+    catalogKey: 'flair:tournament-champion',
+    name: 'Tournament Champion Trophy',
+    category: 'flair',
+    description: 'Gold champion trophy flair awarded for winning an Arena Tournament.',
+    availability: 'free',
+    eventCost: 0,
+    previewAccent: '#F59E0B',
+  },
+  {
     id: 'supreme-architect',
     catalogKey: 'flair:supreme-architect',
     name: 'Supreme Architect Crown',

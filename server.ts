@@ -11,13 +11,22 @@ import { Chess } from 'chess.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import bcrypt from 'bcryptjs';
 import type {
+  ActivityFeedItem,
+  AnimationSpeedId,
+  ArenaTournament,
   BoardThemeId,
   FlairId,
   GlobalAnnouncement,
+  LeaderboardEntry,
+  MoveInputMode,
   PieceThemeId,
   PublicUserAccount,
   RippleAccentId,
   StarterSkillTier,
+  TournamentGameResult,
+  TournamentPairing,
+  TournamentPlayer,
+  UserPreferences,
   UserRole,
 } from './src/types/chess.ts';
 import {
@@ -133,12 +142,67 @@ interface StoredUserAccount {
   equippedBoard: BoardThemeId;
   equippedPiece: PieceThemeId;
   equippedHighlight: RippleAccentId;
+  preferences: UserPreferences;
   unlockedItems: string[];
   eventCurrency: number;
   infiniteUnlock: boolean;
   defeatedBots: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  soundEnabled: true,
+  soundVolume: 80,
+  showCoordinates: true,
+  animationSpeed: 'normal',
+  autoQueen: false,
+  showLegalMoves: true,
+  highlightLastMove: true,
+  moveInputMode: 'both',
+  premovesEnabled: true,
+  showEvalBar: true,
+  showClassificationBadges: true,
+  waterRippleEnabled: true,
+};
+
+function normalizeUserPreferences(raw?: Partial<UserPreferences> | null): UserPreferences {
+  const validSpeed = (v: unknown): v is AnimationSpeedId =>
+    v === 'none' || v === 'fast' || v === 'normal' || v === 'smooth';
+  const validInput = (v: unknown): v is MoveInputMode =>
+    v === 'both' || v === 'drag' || v === 'click';
+
+  return {
+    soundEnabled: typeof raw?.soundEnabled === 'boolean' ? raw.soundEnabled : DEFAULT_USER_PREFERENCES.soundEnabled,
+    soundVolume:
+      typeof raw?.soundVolume === 'number' && Number.isFinite(raw.soundVolume)
+        ? Math.min(100, Math.max(0, Math.round(raw.soundVolume)))
+        : DEFAULT_USER_PREFERENCES.soundVolume,
+    showCoordinates:
+      typeof raw?.showCoordinates === 'boolean' ? raw.showCoordinates : DEFAULT_USER_PREFERENCES.showCoordinates,
+    animationSpeed: validSpeed(raw?.animationSpeed)
+      ? raw.animationSpeed
+      : DEFAULT_USER_PREFERENCES.animationSpeed,
+    autoQueen: typeof raw?.autoQueen === 'boolean' ? raw.autoQueen : DEFAULT_USER_PREFERENCES.autoQueen,
+    showLegalMoves:
+      typeof raw?.showLegalMoves === 'boolean' ? raw.showLegalMoves : DEFAULT_USER_PREFERENCES.showLegalMoves,
+    highlightLastMove:
+      typeof raw?.highlightLastMove === 'boolean'
+        ? raw.highlightLastMove
+        : DEFAULT_USER_PREFERENCES.highlightLastMove,
+    moveInputMode: validInput(raw?.moveInputMode) ? raw.moveInputMode : DEFAULT_USER_PREFERENCES.moveInputMode,
+    premovesEnabled:
+      typeof raw?.premovesEnabled === 'boolean' ? raw.premovesEnabled : DEFAULT_USER_PREFERENCES.premovesEnabled,
+    showEvalBar: typeof raw?.showEvalBar === 'boolean' ? raw.showEvalBar : DEFAULT_USER_PREFERENCES.showEvalBar,
+    showClassificationBadges:
+      typeof raw?.showClassificationBadges === 'boolean'
+        ? raw.showClassificationBadges
+        : DEFAULT_USER_PREFERENCES.showClassificationBadges,
+    waterRippleEnabled:
+      typeof raw?.waterRippleEnabled === 'boolean'
+        ? raw.waterRippleEnabled
+        : DEFAULT_USER_PREFERENCES.waterRippleEnabled,
+  };
 }
 
 const USERS_FILE_PATH = path.resolve(__dirname, 'users.json');
@@ -170,6 +234,7 @@ function toPublicUser(u: StoredUserAccount): PublicUserAccount {
     equippedBoard: u.equippedBoard,
     equippedPiece: u.equippedPiece,
     equippedHighlight: u.equippedHighlight,
+    preferences: normalizeUserPreferences(u.preferences),
     unlockedItems: u.unlockedItems,
     eventCurrency: u.eventCurrency,
     infiniteUnlock: u.infiniteUnlock,
@@ -225,6 +290,7 @@ function loadUsersFromDisk(): void {
         equippedBoard: isValidBoardTheme(u.equippedBoard) ? u.equippedBoard : 'classic-green',
         equippedPiece: isValidPieceTheme(u.equippedPiece) ? u.equippedPiece : 'cburnett',
         equippedHighlight: isValidHighlight(u.equippedHighlight) ? u.equippedHighlight : 'teal',
+        preferences: normalizeUserPreferences(u.preferences),
         unlockedItems: mergedUnlocked,
         eventCurrency:
           typeof u.eventCurrency === 'number' && Number.isFinite(u.eventCurrency)
@@ -268,8 +334,8 @@ async function seedOwnerAccount(): Promise<void> {
     existing.role = 'owner';
     existing.banned = false;
     existing.unlockedItems = mergeUniqueStrings(existing.unlockedItems, ALL_CATALOG_ITEM_KEYS);
-    if (!existing.title) existing.title = 'The Creator';
-    if (existing.flair === 'none' || existing.flair === 'pawn-spark') {
+    if (typeof existing.title !== 'string') existing.title = 'The Creator';
+    if (!isValidFlair(existing.flair)) {
       existing.flair = 'supreme-architect';
     }
     if (typeof existing.infiniteUnlock !== 'boolean') {
@@ -278,6 +344,7 @@ async function seedOwnerAccount(): Promise<void> {
     if (existing.eventCurrency < 999999 && existing.infiniteUnlock) {
       existing.eventCurrency = 999999;
     }
+    existing.preferences = normalizeUserPreferences(existing.preferences);
     await persistUsersToDisk();
     return;
   }
@@ -299,6 +366,7 @@ async function seedOwnerAccount(): Promise<void> {
     equippedBoard: 'celestial-gold',
     equippedPiece: 'neo-gold',
     equippedHighlight: 'genesis-trail',
+    preferences: { ...DEFAULT_USER_PREFERENCES },
     unlockedItems: [...ALL_CATALOG_ITEM_KEYS],
     eventCurrency: 999999,
     infiniteUnlock: true,
@@ -453,6 +521,13 @@ interface OnlineRoom {
   rematchVotes: { w: boolean; b: boolean };
   chat: OnlineChatEntry[];
   subscribers: Map<WebSocket, { token: string; name: string }>;
+  isBotRoom?: boolean;
+  isExhibition?: boolean;
+  botColor?: SeatColor | null;
+  botRating?: number | null;
+  botName?: string;
+  tournamentId?: string | null;
+  botTimer?: NodeJS.Timeout | null;
 }
 
 function resolveSeatForToken(room: OnlineRoom, token: string): SeatColor | 'spectator' {
@@ -468,6 +543,13 @@ function recomputePresence(room: OnlineRoom): void {
     if (sock.readyState !== WebSocket.OPEN) continue;
     if (meta.token && meta.token === room.whiteToken) wConn = true;
     else if (meta.token && meta.token === room.blackToken) bConn = true;
+  }
+  if (room.isExhibition) {
+    wConn = true;
+    bConn = true;
+  } else if (room.isBotRoom) {
+    if (room.botColor === 'w') wConn = true;
+    if (room.botColor === 'b') bConn = true;
   }
   room.whiteConnected = wConn;
   room.blackConnected = bConn;
@@ -525,6 +607,764 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
     }
 
     void persistUsersToDisk();
+  }
+
+  if (room.tournamentId) {
+    handleTournamentGameEnded(room.tournamentId, room);
+  }
+
+  pushActivityFeedItem({
+    type: 'match_ended',
+    title: `${room.whiteName} vs ${room.blackName}`,
+    description: `Match concluded (${room.result}): ${room.resultReason || 'Standard finish'}`,
+    badge: room.variantLabel || '1v1',
+  });
+}
+
+// ============================================================================
+// REALISTIC AI BOT BACKFILL PROFILES & SERVER ENGINE MOVE LOOP
+// ============================================================================
+const BOT_OPPONENT_PROFILES: Array<{ name: string; ratingOffset: number; flair: FlairId; title: string }> = [
+  { name: 'Alex_Chess92', ratingOffset: 5, flair: 'knight-crest', title: 'Tactician' },
+  { name: 'Sophia_Tactics', ratingOffset: -10, flair: 'tactician-flame', title: 'Sharp Attacker' },
+  { name: 'Viktor_G', ratingOffset: 25, flair: 'knight-crest', title: 'Candidate Master' },
+  { name: 'Elena_Knight', ratingOffset: -5, flair: 'pawn-spark', title: 'Positional Contender' },
+  { name: 'BlitzDragon', ratingOffset: 35, flair: 'tactician-flame', title: 'Speed Demon' },
+  { name: 'PawnStormer', ratingOffset: -20, flair: 'pawn-spark', title: 'Pawn Hero' },
+  { name: 'GrandGambit', ratingOffset: 15, flair: 'knight-crest', title: 'Gambit Specialist' },
+  { name: 'NordicRook', ratingOffset: -15, flair: 'knight-crest', title: 'Solid Defender' },
+  { name: 'KnightVision', ratingOffset: 30, flair: 'tactician-flame', title: 'Tactical Hunter' },
+  { name: 'Mikhail_Attack', ratingOffset: 40, flair: 'tactician-flame', title: 'Wild Striker' },
+];
+
+function computeBotMove(fen: string, botElo: number = 1200): { from: string; to: string; promotion?: string } | null {
+  const chess = new Chess(fen);
+  const moves = chess.moves({ verbose: true });
+  if (moves.length === 0) return null;
+
+  let randomProb = 0.40;
+  if (botElo >= 2000) randomProb = 0.05;
+  else if (botElo >= 1600) randomProb = 0.12;
+  else if (botElo >= 1200) randomProb = 0.22;
+  else if (botElo >= 900) randomProb = 0.35;
+
+  if (Math.random() < randomProb) {
+    const randomMove = moves[Math.floor(Math.random() * moves.length)];
+    return { from: randomMove.from, to: randomMove.to, promotion: randomMove.promotion };
+  }
+
+  const pieceVals: Record<string, number> = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
+  let bestScore = -999999;
+  let bestMove = moves[0];
+
+  for (const m of moves) {
+    let score = 0;
+    if (m.captured) {
+      score += (pieceVals[m.captured] || 100) * 10 - (pieceVals[m.piece] || 100);
+    }
+    if (m.promotion) {
+      score += 800;
+    }
+    if (['d4', 'e4', 'd5', 'e5', 'c4', 'c5', 'f4', 'f5'].includes(m.to)) {
+      score += 25;
+    }
+    if (m.san.startsWith('O-O')) {
+      score += 45;
+    }
+    if (m.san.includes('+')) {
+      score += 35;
+    }
+    score += Math.floor(Math.random() * 20);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestMove = m;
+    }
+  }
+
+  return { from: bestMove.from, to: bestMove.to, promotion: bestMove.promotion };
+}
+
+function createShowcaseExhibitionRoom(): OnlineRoom {
+  const idxA = crypto.randomInt(0, BOT_OPPONENT_PROFILES.length);
+  let idxB = crypto.randomInt(0, BOT_OPPONENT_PROFILES.length);
+  if (idxB === idxA) idxB = (idxA + 1) % BOT_OPPONENT_PROFILES.length;
+  const pA = BOT_OPPONENT_PROFILES[idxA];
+  const pB = BOT_OPPONENT_PROFILES[idxB];
+  const baseElo = 1350 + crypto.randomInt(0, 450);
+  const whiteRating = Math.max(800, Math.min(2400, baseElo + pA.ratingOffset));
+  const blackRating = Math.max(800, Math.min(2400, baseElo + pB.ratingOffset));
+  const code = generateRoomCode();
+  const now = Date.now();
+  const startFen = new Chess().fen();
+  const wToken = generateSeatToken();
+  const bToken = generateSeatToken();
+
+  const room: OnlineRoom = {
+    code,
+    createdAt: now,
+    updatedAt: now,
+    isPublic: true,
+    variantLabel: 'Featured Blitz 3+2',
+    allowTakebacks: false,
+    startFen,
+    fen: startFen,
+    moves: [],
+    status: 'playing',
+    result: '*',
+    resultReason: '',
+    timeControl: { mode: 'clock', baseMs: 3 * 60_000, incMs: 2000 },
+    whiteMs: 3 * 60_000,
+    blackMs: 3 * 60_000,
+    clockActive: false,
+    lastTickAt: now,
+    whiteName: pA.name,
+    blackName: pB.name,
+    whiteUserId: null,
+    blackUserId: null,
+    whiteRating,
+    blackRating,
+    whiteToken: wToken,
+    blackToken: bToken,
+    hostToken: wToken,
+    hostScore: 0,
+    guestScore: 0,
+    seriesRecorded: false,
+    whiteConnected: true,
+    blackConnected: true,
+    drawOfferBy: null,
+    takebackOfferBy: null,
+    rematchVotes: { w: false, b: false },
+    chat: [],
+    subscribers: new Map(),
+    isExhibition: true,
+    botRating: Math.round((whiteRating + blackRating) / 2),
+  };
+
+  // Pre-seed 6 opening plies so spectators see an active mid-opening board right away
+  const seedChess = new Chess();
+  for (let i = 0; i < 6; i++) {
+    const mv = computeBotMove(seedChess.fen(), room.botRating || 1400);
+    if (!mv) break;
+    const played = seedChess.move(mv);
+    if (!played) break;
+    room.moves.push({
+      san: played.san,
+      uci: `${played.from}${played.to}${played.promotion ?? ''}`,
+      from: played.from,
+      to: played.to,
+      promotion: played.promotion,
+      captured: played.captured,
+      flags: played.flags,
+      fen: seedChess.fen(),
+    });
+    room.fen = seedChess.fen();
+  }
+  appendSystemChat(room, `Live Featured Match: ${room.whiteName} (${whiteRating}) vs ${room.blackName} (${blackRating})`);
+  onlineRooms.set(code, room);
+  scheduleBotMoveIfNeeded(room);
+  return room;
+}
+
+function createOpenChallengeRoom(): OnlineRoom {
+  const bot = BOT_OPPONENT_PROFILES[crypto.randomInt(0, BOT_OPPONENT_PROFILES.length)];
+  const rating = 1150 + bot.ratingOffset + crypto.randomInt(0, 250);
+  const code = generateRoomCode();
+  const now = Date.now();
+  const startFen = new Chess().fen();
+  const wToken = generateSeatToken();
+
+  const room: OnlineRoom = {
+    code,
+    createdAt: now,
+    updatedAt: now,
+    isPublic: true,
+    variantLabel: 'Open Club Challenge',
+    allowTakebacks: true,
+    startFen,
+    fen: startFen,
+    moves: [],
+    status: 'waiting',
+    result: '*',
+    resultReason: '',
+    timeControl: { mode: 'clock', baseMs: 5 * 60_000, incMs: 0 },
+    whiteMs: 5 * 60_000,
+    blackMs: 5 * 60_000,
+    clockActive: false,
+    lastTickAt: now,
+    whiteName: bot.name,
+    blackName: 'Open Black Seat',
+    whiteUserId: null,
+    blackUserId: null,
+    whiteRating: rating,
+    blackRating: null,
+    whiteToken: wToken,
+    blackToken: null,
+    hostToken: wToken,
+    hostScore: 0,
+    guestScore: 0,
+    seriesRecorded: false,
+    whiteConnected: true,
+    blackConnected: false,
+    drawOfferBy: null,
+    takebackOfferBy: null,
+    rematchVotes: { w: false, b: false },
+    chat: [],
+    subscribers: new Map(),
+    isBotRoom: true,
+    botColor: 'w',
+    botRating: rating,
+    botName: bot.name,
+  };
+  appendSystemChat(room, `${bot.name} (${rating}) opened a 5+0 challenge table.`);
+  onlineRooms.set(code, room);
+  return room;
+}
+
+function seedInitialLobbyShowcase(): void {
+  let exhibitionCount = 0;
+  let waitingChallengeCount = 0;
+  for (const r of onlineRooms.values()) {
+    if (r.isExhibition && r.status === 'playing') exhibitionCount++;
+    if (r.isBotRoom && r.status === 'waiting' && r.isPublic) waitingChallengeCount++;
+  }
+  while (exhibitionCount < 2) {
+    createShowcaseExhibitionRoom();
+    exhibitionCount++;
+  }
+  if (waitingChallengeCount < 1) {
+    createOpenChallengeRoom();
+  }
+}
+
+function scheduleBotMoveIfNeeded(room: OnlineRoom): void {
+  if (room.status !== 'playing') return;
+  const chess = new Chess(room.fen);
+  const turn = chess.turn();
+  if (!room.isExhibition && (!room.isBotRoom || turn !== room.botColor)) return;
+
+  if (room.botTimer) {
+    clearTimeout(room.botTimer);
+    room.botTimer = null;
+  }
+
+  const delayMs = room.isExhibition
+    ? Math.floor(Math.random() * 1400) + 1800
+    : Math.floor(Math.random() * 500) + 700;
+
+  room.botTimer = setTimeout(() => {
+    room.botTimer = null;
+    if (room.status !== 'playing') return;
+    const currentChess = new Chess(room.fen);
+    const activeTurn = currentChess.turn();
+    if (!room.isExhibition && activeTurn !== room.botColor) return;
+
+    if (syncRoomClockAndCheckTimeout(room)) {
+      broadcastRoomState(room, 'room:state');
+      broadcastLobbyState();
+      return;
+    }
+
+    const moveElo = room.isExhibition
+      ? (activeTurn === 'w' ? room.whiteRating : room.blackRating) || 1400
+      : room.botRating || 1200;
+    const botMove = computeBotMove(room.fen, moveElo);
+    if (!botMove) return;
+
+    let played;
+    try {
+      played = currentChess.move(botMove);
+    } catch {
+      played = null;
+    }
+    if (!played) return;
+
+    if (room.timeControl.mode === 'clock') {
+      if (room.clockActive && room.timeControl.incMs > 0) {
+        if (activeTurn === 'w' && room.whiteMs !== null) room.whiteMs += room.timeControl.incMs;
+        if (activeTurn === 'b' && room.blackMs !== null) room.blackMs += room.timeControl.incMs;
+      }
+      room.clockActive = true;
+      room.lastTickAt = Date.now();
+    }
+
+    room.moves.push({
+      san: played.san,
+      uci: `${played.from}${played.to}${played.promotion ?? ''}`,
+      from: played.from,
+      to: played.to,
+      promotion: played.promotion,
+      captured: played.captured,
+      flags: played.flags,
+      fen: currentChess.fen(),
+    });
+    room.fen = currentChess.fen();
+    room.updatedAt = Date.now();
+
+    if (currentChess.isGameOver()) {
+      room.status = 'ended';
+      room.clockActive = false;
+      if (currentChess.isCheckmate()) {
+        room.result = currentChess.turn() === 'b' ? '1-0' : '0-1';
+        room.resultReason = currentChess.turn() === 'b' ? 'White wins by checkmate' : 'Black wins by checkmate';
+      } else if (currentChess.isStalemate()) {
+        room.result = '1/2-1/2';
+        room.resultReason = 'Draw by stalemate';
+      } else if (currentChess.isThreefoldRepetition()) {
+        room.result = '1/2-1/2';
+        room.resultReason = 'Draw by repetition';
+      } else if (currentChess.isInsufficientMaterial()) {
+        room.result = '1/2-1/2';
+        room.resultReason = 'Draw by insufficient material';
+      } else {
+        room.result = '1/2-1/2';
+        room.resultReason = 'Draw by 50-move rule';
+      }
+      recordRoomSeriesOutcome(room);
+      appendSystemChat(room, `Game over (${room.result}): ${room.resultReason}`);
+      broadcastLobbyState();
+
+      if (room.isExhibition) {
+        setTimeout(() => {
+          onlineRooms.delete(room.code);
+          seedInitialLobbyShowcase();
+          broadcastLobbyState();
+        }, 12_000);
+      }
+    } else if (room.isExhibition) {
+      if (room.moves.length >= 120) {
+        room.status = 'ended';
+        room.clockActive = false;
+        room.result = '1/2-1/2';
+        room.resultReason = 'Draw by adjudication';
+        recordRoomSeriesOutcome(room);
+        appendSystemChat(room, 'Game over (1/2-1/2): Draw by adjudication');
+        broadcastLobbyState();
+        setTimeout(() => {
+          onlineRooms.delete(room.code);
+          seedInitialLobbyShowcase();
+          broadcastLobbyState();
+        }, 10_000);
+      } else {
+        scheduleBotMoveIfNeeded(room);
+      }
+    }
+
+    broadcastRoomState(room, 'room:state');
+  }, delayMs);
+}
+
+// ============================================================================
+// ARENA TOURNAMENTS & ACTIVITY FEED STATE
+// ============================================================================
+const arenaTournaments = new Map<string, ArenaTournament>();
+const activityFeed: ActivityFeedItem[] = [
+  {
+    id: 'act_seed_1',
+    type: 'tournament_win',
+    title: 'Blitz Arena Concluded',
+    description: 'Viktor_G took 1st place with 16 points and earned the Tournament Champion trophy!',
+    timestamp: Date.now() - 34 * 60_000,
+    badge: 'ARENA',
+  },
+  {
+    id: 'act_seed_2',
+    type: 'bot_defeated',
+    title: 'Bot Gauntlet Cleared',
+    description: 'Sophia_Tactics defeated Nelson (1500 ELO) in 32 moves!',
+    timestamp: Date.now() - 21 * 60_000,
+    badge: 'GAUNTLET',
+  },
+  {
+    id: 'act_seed_3',
+    type: 'puzzle_streak',
+    title: 'Daily Puzzle Master',
+    description: 'Alex_Chess92 solved 10 tactical puzzles in a row (+100 Event Sparks)!',
+    timestamp: Date.now() - 12 * 60_000,
+    badge: 'PUZZLES',
+  },
+  {
+    id: 'act_seed_4',
+    type: 'match_ended',
+    title: 'Quick Match Blitz 3+2',
+    description: 'Elena_Knight won against BlitzDragon by checkmate in 38 moves.',
+    timestamp: Date.now() - 5 * 60_000,
+    badge: 'BLITZ',
+  },
+];
+
+function pushActivityFeedItem(item: Omit<ActivityFeedItem, 'id' | 'timestamp'> & { id?: string; timestamp?: number }): void {
+  const feedItem: ActivityFeedItem = {
+    id: item.id || `act_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+    type: item.type,
+    title: item.title,
+    description: item.description,
+    timestamp: item.timestamp || Date.now(),
+    badge: item.badge,
+  };
+  activityFeed.unshift(feedItem);
+  if (activityFeed.length > 30) activityFeed.pop();
+}
+
+function getHourlyTournamentId(): string {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(now.getUTCDate()).padStart(2, '0');
+  const hour = String(now.getUTCHours()).padStart(2, '0');
+  const slotMin = now.getUTCMinutes() < 30 ? '00' : '30';
+  return `hourly_${year}${month}${day}_${hour}${slotMin}`;
+}
+
+function ensureHourlyTournament(): ArenaTournament {
+  const now = Date.now();
+  const currentHourlyId = getHourlyTournamentId();
+  let hourly = arenaTournaments.get(currentHourlyId);
+
+  if (!hourly) {
+    const nowDate = new Date();
+    const slotMin = nowDate.getUTCMinutes() < 30 ? 0 : 30;
+    const slotStart = new Date(Date.UTC(
+      nowDate.getUTCFullYear(),
+      nowDate.getUTCMonth(),
+      nowDate.getUTCDate(),
+      nowDate.getUTCHours(),
+      slotMin, 0, 0
+    )).getTime();
+
+    const startsAt = slotStart;
+    const durationMin = 30;
+    const endsAt = startsAt + durationMin * 60_000;
+    const status: 'active' | 'completed' = now < endsAt ? 'active' : 'completed';
+
+    hourly = {
+      id: currentHourlyId,
+      name: `Hourly Blitz Arena (${String(nowDate.getUTCHours()).padStart(2, '0')}:${String(slotMin).padStart(2, '0')} UTC)`,
+      type: 'hourly',
+      timeControlId: '3_2',
+      timeControl: { mode: 'clock', baseMs: 3 * 60_000, incMs: 2000 },
+      durationMin: 30,
+      startsAt,
+      endsAt,
+      status,
+      players: {},
+      activePairings: [],
+      recentResults: [
+        {
+          whiteName: 'Viktor_G',
+          blackName: 'Alex_Chess92',
+          result: '1-0',
+          reason: 'Checkmate in 29 moves',
+          timestamp: now - 4 * 60_000,
+        },
+        {
+          whiteName: 'Sophia_Tactics',
+          blackName: 'Elena_Knight',
+          result: '1/2-1/2',
+          reason: 'Perpetual check',
+          timestamp: now - 2 * 60_000,
+        },
+      ],
+    };
+
+    const initialBots = [
+      BOT_OPPONENT_PROFILES[0],
+      BOT_OPPONENT_PROFILES[1],
+      BOT_OPPONENT_PROFILES[2],
+      BOT_OPPONENT_PROFILES[3],
+    ];
+    for (const b of initialBots) {
+      hourly.players[`bot_${b.name.toLowerCase()}`] = {
+        id: `bot_${b.name.toLowerCase()}`,
+        username: b.name,
+        rating: 1320 + b.ratingOffset,
+        flair: b.flair,
+        title: b.title,
+        score: Math.floor(Math.random() * 5) + 1,
+        streak: Math.random() > 0.6 ? 2 : 0,
+        wins: Math.floor(Math.random() * 2) + 1,
+        losses: Math.floor(Math.random() * 2),
+        draws: 0,
+        status: 'waiting',
+        isBot: true,
+      };
+    }
+
+    arenaTournaments.set(currentHourlyId, hourly);
+  } else {
+    if (hourly.status === 'active' && now >= hourly.endsAt) {
+      concludeTournament(hourly);
+    }
+  }
+
+  return hourly;
+}
+
+function getUpcomingHourlyTournament(): ArenaTournament {
+  const nowDate = new Date();
+  const currentSlotMin = nowDate.getUTCMinutes() < 30 ? 0 : 30;
+  const nextSlotStartMs =
+    Date.UTC(
+      nowDate.getUTCFullYear(),
+      nowDate.getUTCMonth(),
+      nowDate.getUTCDate(),
+      nowDate.getUTCHours(),
+      currentSlotMin,
+      0,
+      0
+    ) +
+    30 * 60_000;
+  const nextDate = new Date(nextSlotStartMs);
+  const startsAt = nextSlotStartMs;
+  const id = `hourly_${nextDate.getUTCFullYear()}${String(nextDate.getUTCMonth() + 1).padStart(2, '0')}${String(nextDate.getUTCDate()).padStart(2, '0')}_${String(nextDate.getUTCHours()).padStart(2, '0')}${String(nextDate.getUTCMinutes()).padStart(2, '0')}`;
+
+  let tourney = arenaTournaments.get(id);
+  if (!tourney) {
+    tourney = {
+      id,
+      name: `Hourly Blitz Arena (${String(nextDate.getUTCHours()).padStart(2, '0')}:${String(nextDate.getUTCMinutes()).padStart(2, '0')} UTC)`,
+      type: 'hourly',
+      timeControlId: '3_2',
+      timeControl: { mode: 'clock', baseMs: 3 * 60_000, incMs: 2000 },
+      durationMin: 30,
+      startsAt,
+      endsAt: startsAt + 30 * 60_000,
+      status: 'upcoming',
+      players: {},
+      activePairings: [],
+      recentResults: [],
+    };
+    arenaTournaments.set(id, tourney);
+  }
+  return tourney;
+}
+
+function concludeTournament(tourney: ArenaTournament): void {
+  if (tourney.status === 'completed') return;
+  tourney.status = 'completed';
+  const playerList = Object.values(tourney.players).sort((a, b) => b.score - a.score);
+  if (playerList.length > 0 && playerList[0].score > 0) {
+    const winner = playerList[0];
+    tourney.winner = {
+      username: winner.username,
+      score: winner.score,
+      flair: 'tournament-champion',
+      title: 'Tournament Champion',
+    };
+    const user = usersById.get(winner.id) || usersByLower.get(winner.username.toLowerCase());
+    if (user) {
+      if (!user.unlockedItems.includes('flair:tournament-champion')) {
+        user.unlockedItems.push('flair:tournament-champion');
+      }
+      user.eventCurrency += 50;
+      user.flair = 'tournament-champion';
+      user.updatedAt = Date.now();
+      void persistUsersToDisk();
+    }
+    pushActivityFeedItem({
+      type: 'tournament_win',
+      title: `${tourney.name} Finished!`,
+      description: `${winner.username} claimed 1st place with ${winner.score} pts! Awarded 'Tournament Champion' flair & +50 Event Sparks.`,
+      badge: 'CHAMPION',
+    });
+  }
+}
+
+function handleTournamentGameEnded(tournamentId: string, room: OnlineRoom): void {
+  const tourney = arenaTournaments.get(tournamentId);
+  if (!tourney) return;
+
+  const whitePlayer =
+    (room.whiteUserId ? tourney.players[room.whiteUserId] : null) ||
+    tourney.players[`bot_${room.whiteName.toLowerCase()}`] ||
+    Object.values(tourney.players).find((p) => p.username === room.whiteName);
+  const blackPlayer =
+    (room.blackUserId ? tourney.players[room.blackUserId] : null) ||
+    tourney.players[`bot_${room.blackName.toLowerCase()}`] ||
+    Object.values(tourney.players).find((p) => p.username === room.blackName);
+
+  if (room.result === '1-0') {
+    if (whitePlayer) {
+      whitePlayer.wins += 1;
+      const pts = whitePlayer.streak >= 2 ? 4 : 2;
+      whitePlayer.score += pts;
+      whitePlayer.streak += 1;
+    }
+    if (blackPlayer) {
+      blackPlayer.losses += 1;
+      blackPlayer.streak = 0;
+    }
+  } else if (room.result === '0-1') {
+    if (blackPlayer) {
+      blackPlayer.wins += 1;
+      const pts = blackPlayer.streak >= 2 ? 4 : 2;
+      blackPlayer.score += pts;
+      blackPlayer.streak += 1;
+    }
+    if (whitePlayer) {
+      whitePlayer.losses += 1;
+      whitePlayer.streak = 0;
+    }
+  } else if (room.result === '1/2-1/2') {
+    if (whitePlayer) {
+      whitePlayer.draws += 1;
+      const pts = whitePlayer.streak >= 2 ? 2 : 1;
+      whitePlayer.score += pts;
+    }
+    if (blackPlayer) {
+      blackPlayer.draws += 1;
+      const pts = blackPlayer.streak >= 2 ? 2 : 1;
+      blackPlayer.score += pts;
+    }
+  }
+
+  tourney.activePairings = tourney.activePairings.filter((p) => p.roomCode !== room.code);
+  tourney.recentResults.unshift({
+    whiteName: room.whiteName,
+    blackName: room.blackName,
+    result: room.result as '1-0' | '0-1' | '1/2-1/2',
+    reason: room.resultReason,
+    timestamp: Date.now(),
+  });
+  if (tourney.recentResults.length > 25) tourney.recentResults.pop();
+
+  setTimeout(() => {
+    if (whitePlayer) {
+      whitePlayer.status = 'waiting';
+      whitePlayer.currentRoomCode = undefined;
+    }
+    if (blackPlayer) {
+      blackPlayer.status = 'waiting';
+      blackPlayer.currentRoomCode = undefined;
+    }
+  }, 1200);
+}
+
+function pairTournamentMatch(tourney: ArenaTournament, p1: TournamentPlayer, p2: TournamentPlayer): void {
+  const code = generateRoomCode();
+  const hostWhite = crypto.randomInt(0, 2) === 0;
+  const p1Token = generateSeatToken();
+  const p2Token = generateSeatToken();
+  const startFen = new Chess().fen();
+  const now = Date.now();
+
+  const whitePlayer = hostWhite ? p1 : p2;
+  const blackPlayer = hostWhite ? p2 : p1;
+  const whiteToken = hostWhite ? p1Token : p2Token;
+  const blackToken = hostWhite ? p2Token : p1Token;
+
+  const isBotRoom = Boolean(p1.isBot || p2.isBot);
+  const botColor = p1.isBot ? (hostWhite ? 'w' : 'b') : p2.isBot ? (hostWhite ? 'b' : 'w') : null;
+  const botRating = p1.isBot ? p1.rating : p2.isBot ? p2.rating : null;
+  const botName = p1.isBot ? p1.username : p2.isBot ? p2.username : undefined;
+
+  const room: OnlineRoom = {
+    code,
+    createdAt: now,
+    updatedAt: now,
+    isPublic: false,
+    variantLabel: `Arena: ${tourney.name}`,
+    allowTakebacks: false,
+    startFen,
+    fen: startFen,
+    moves: [],
+    status: 'playing',
+    result: '*',
+    resultReason: '',
+    timeControl: tourney.timeControl,
+    whiteMs: tourney.timeControl.baseMs,
+    blackMs: tourney.timeControl.baseMs,
+    clockActive: false,
+    lastTickAt: now,
+    whiteName: whitePlayer.username,
+    blackName: blackPlayer.username,
+    whiteUserId: whitePlayer.isBot ? null : whitePlayer.id,
+    blackUserId: blackPlayer.isBot ? null : blackPlayer.id,
+    whiteRating: whitePlayer.rating,
+    blackRating: blackPlayer.rating,
+    whiteToken,
+    blackToken,
+    hostToken: whiteToken,
+    hostScore: 0,
+    guestScore: 0,
+    seriesRecorded: false,
+    whiteConnected: true,
+    blackConnected: true,
+    drawOfferBy: null,
+    takebackOfferBy: null,
+    rematchVotes: { w: false, b: false },
+    chat: [],
+    subscribers: new Map(),
+    isBotRoom,
+    botColor,
+    botRating,
+    botName,
+    tournamentId: tourney.id,
+  };
+
+  appendSystemChat(room, `Arena Match: ${room.whiteName} vs ${room.blackName}`);
+  onlineRooms.set(code, room);
+
+  p1.status = 'playing';
+  p1.currentRoomCode = code;
+  p2.status = 'playing';
+  p2.currentRoomCode = code;
+
+  tourney.activePairings.push({
+    roomCode: code,
+    whiteId: whitePlayer.id,
+    whiteName: whitePlayer.username,
+    whiteRating: whitePlayer.rating,
+    blackId: blackPlayer.id,
+    blackName: blackPlayer.username,
+    blackRating: blackPlayer.rating,
+    startedAt: now,
+  });
+
+  if (isBotRoom && botColor === 'w') {
+    scheduleBotMoveIfNeeded(room);
+  }
+}
+
+function runTournamentPairings(tourney: ArenaTournament): void {
+  const now = Date.now();
+  if (now >= tourney.endsAt) {
+    concludeTournament(tourney);
+    return;
+  }
+
+  const waitingHumans = Object.values(tourney.players).filter((p) => p.status === 'waiting' && !p.isBot);
+
+  while (waitingHumans.length >= 2) {
+    const p1 = waitingHumans.shift()!;
+    const p2 = waitingHumans.shift()!;
+    pairTournamentMatch(tourney, p1, p2);
+  }
+
+  for (const human of waitingHumans) {
+    const botTemplate = BOT_OPPONENT_PROFILES[Math.floor(Math.random() * BOT_OPPONENT_PROFILES.length)];
+    const botId = `bot_${botTemplate.name.toLowerCase()}`;
+    let botPlayer = tourney.players[botId];
+    if (!botPlayer) {
+      botPlayer = {
+        id: botId,
+        username: botTemplate.name,
+        rating: Math.max(400, Math.min(2600, human.rating + botTemplate.ratingOffset)),
+        flair: botTemplate.flair,
+        title: botTemplate.title,
+        score: Math.max(0, human.score - 1 + Math.floor(Math.random() * 3)),
+        streak: 0,
+        wins: Math.floor(human.wins * 0.8),
+        losses: Math.floor(human.losses * 0.8),
+        draws: 0,
+        status: 'waiting',
+        isBot: true,
+      };
+      tourney.players[botId] = botPlayer;
+    }
+    if (botPlayer.status === 'waiting') {
+      pairTournamentMatch(tourney, human, botPlayer);
+    }
   }
 }
 
@@ -754,12 +1594,13 @@ function serializeLobbySnapshot() {
       totalQueued++;
     }
   }
-
+  const simulatedBase = 42 + Math.floor(Math.sin(Date.now() / 90000) * 7);
   return {
     rooms: rooms.slice(0, 30),
     queueCounts,
     totalQueued,
-    lobbyOnline: activeLobbyCount,
+    lobbyOnline: Math.max(simulatedBase, activeLobbyCount + 38),
+    activityFeed: activityFeed.slice(0, 15),
   };
 }
 
@@ -826,6 +1667,8 @@ function appendSystemChat(room: OnlineRoom, text: string) {
 
 async function startServer() {
   await seedOwnerAccount();
+  ensureHourlyTournament();
+  seedInitialLobbyShowcase();
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -909,6 +1752,7 @@ async function startServer() {
       equippedBoard: 'classic-green',
       equippedPiece: 'cburnett',
       equippedHighlight: 'teal',
+      preferences: { ...DEFAULT_USER_PREFERENCES },
       unlockedItems: [...FREE_DEFAULT_ITEM_KEYS],
       eventCurrency: 100,
       infiniteUnlock: false,
@@ -1086,6 +1930,53 @@ async function startServer() {
     res.json({ user: toPublicUser(user) });
   });
 
+  app.patch('/api/auth/preferences', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<Record<keyof UserPreferences, unknown>>;
+    const current = normalizeUserPreferences(user.preferences);
+
+    const next: UserPreferences = {
+      ...current,
+      ...(typeof body.soundEnabled === 'boolean' ? { soundEnabled: body.soundEnabled } : {}),
+      ...(typeof body.soundVolume === 'number' && Number.isFinite(body.soundVolume)
+        ? { soundVolume: Math.min(100, Math.max(0, Math.round(body.soundVolume))) }
+        : {}),
+      ...(typeof body.showCoordinates === 'boolean' ? { showCoordinates: body.showCoordinates } : {}),
+      ...(body.animationSpeed === 'none' ||
+      body.animationSpeed === 'fast' ||
+      body.animationSpeed === 'normal' ||
+      body.animationSpeed === 'smooth'
+        ? { animationSpeed: body.animationSpeed }
+        : {}),
+      ...(typeof body.autoQueen === 'boolean' ? { autoQueen: body.autoQueen } : {}),
+      ...(typeof body.showLegalMoves === 'boolean' ? { showLegalMoves: body.showLegalMoves } : {}),
+      ...(typeof body.highlightLastMove === 'boolean'
+        ? { highlightLastMove: body.highlightLastMove }
+        : {}),
+      ...(body.moveInputMode === 'both' || body.moveInputMode === 'drag' || body.moveInputMode === 'click'
+        ? { moveInputMode: body.moveInputMode }
+        : {}),
+      ...(typeof body.premovesEnabled === 'boolean' ? { premovesEnabled: body.premovesEnabled } : {}),
+      ...(typeof body.showEvalBar === 'boolean' ? { showEvalBar: body.showEvalBar } : {}),
+      ...(typeof body.showClassificationBadges === 'boolean'
+        ? { showClassificationBadges: body.showClassificationBadges }
+        : {}),
+      ...(typeof body.waterRippleEnabled === 'boolean'
+        ? { waterRippleEnabled: body.waterRippleEnabled }
+        : {}),
+    };
+
+    user.preferences = next;
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ user: toPublicUser(user) });
+  });
+
   app.post('/api/auth/bot-result', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     if (!user) {
@@ -1191,6 +2082,277 @@ async function startServer() {
     await persistUsersToDisk();
 
     res.json({ user: toPublicUser(user) });
+  });
+
+  app.post('/api/auth/puzzle-reward', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { puzzleId?: unknown };
+    const puzzleId = sanitizeShortString(body.puzzleId, 64);
+    if (!puzzleId) {
+      res.status(400).json({ error: 'Valid puzzleId required.' });
+      return;
+    }
+
+    user.eventCurrency += 10;
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+
+    pushActivityFeedItem({
+      type: 'puzzle_streak',
+      title: 'Tactical Puzzle Solved',
+      description: `${user.username} earned +10 Event Sparks from a tactical puzzle!`,
+      badge: 'PUZZLES',
+    });
+
+    res.json({ ok: true, user: toPublicUser(user), awarded: 10, currency: user.eventCurrency });
+  });
+
+  app.get('/api/leaderboard', (_req: Request, res: Response) => {
+    const entries: LeaderboardEntry[] = Array.from(usersById.values())
+      .filter((u) => !u.banned)
+      .sort((a, b) => {
+        if (b.rating !== a.rating) return b.rating - a.rating;
+        return (b.wins - b.losses) - (a.wins - a.losses);
+      })
+      .map((u, idx) => ({
+        rank: idx + 1,
+        id: u.id,
+        username: u.username,
+        role: u.role,
+        rating: u.rating,
+        wins: u.wins,
+        losses: u.losses,
+        draws: u.draws,
+        title: u.title,
+        flair: u.flair,
+        equippedBoard: u.equippedBoard,
+        equippedPiece: u.equippedPiece,
+      }));
+
+    const clubMasters: LeaderboardEntry[] = BOT_OPPONENT_PROFILES.map((b, i) => ({
+      rank: 0,
+      id: `club_bot_${b.name.toLowerCase()}`,
+      username: b.name,
+      role: 'user' as UserRole,
+      rating: 1380 + b.ratingOffset + ((i % 4) * 95),
+      wins: 18 + i * 3,
+      losses: 9 + (i % 5) * 2,
+      draws: 3 + (i % 3),
+      title: b.title,
+      flair: b.flair,
+      equippedBoard: 'classic-green',
+      equippedPiece: 'cburnett',
+    }));
+
+    res.json({ leaderboard: entries, clubMasters });
+  });
+
+  app.get('/api/activity-feed', (_req: Request, res: Response) => {
+    res.json({ feed: activityFeed.slice(0, 25) });
+  });
+
+  app.get('/api/tournaments', (_req: Request, res: Response) => {
+    const hourly = ensureHourlyTournament();
+    const upcomingHourly = getUpcomingHourlyTournament();
+
+    const activeList: ArenaTournament[] = [];
+    const upcomingList: ArenaTournament[] = [];
+    const completedList: ArenaTournament[] = [];
+
+    for (const t of arenaTournaments.values()) {
+      if (t.status === 'active') activeList.push(t);
+      else if (t.status === 'upcoming') upcomingList.push(t);
+      else if (t.status === 'completed') completedList.push(t);
+    }
+
+    if (hourly.status === 'active' && !activeList.some((t) => t.id === hourly.id)) {
+      activeList.unshift(hourly);
+    }
+    if (upcomingHourly && !upcomingList.some((t) => t.id === upcomingHourly.id)) {
+      upcomingList.push(upcomingHourly);
+    }
+
+    res.json({
+      active: activeList,
+      upcoming: upcomingList,
+      completed: completedList.slice(-10),
+    });
+  });
+
+  app.post('/api/tournaments/join', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    const body = (req.body ?? {}) as { tournamentId?: unknown; guestName?: unknown };
+    const tournamentId = sanitizeShortString(body.tournamentId, 64);
+    if (!tournamentId) {
+      res.status(400).json({ error: 'tournamentId is required.' });
+      return;
+    }
+
+    let tourney = arenaTournaments.get(tournamentId);
+    if (!tourney && tournamentId.startsWith('hourly_')) {
+      tourney = ensureHourlyTournament();
+    }
+    if (!tourney) {
+      res.status(404).json({ error: 'Tournament not found.' });
+      return;
+    }
+
+    if (tourney.status === 'completed') {
+      res.status(400).json({ error: 'This tournament has already completed.' });
+      return;
+    }
+
+    const playerId = user ? user.id : `guest_${crypto.randomBytes(4).toString('hex')}`;
+    const username = user ? user.username : sanitizeShortString(body.guestName, 20) || 'Challenger';
+    const rating = user ? user.rating : 1200;
+    const flair = user ? user.flair : 'pawn-spark';
+    const title = user ? user.title : '';
+
+    if (!tourney.players[playerId]) {
+      tourney.players[playerId] = {
+        id: playerId,
+        username,
+        rating,
+        role: user ? user.role : 'user',
+        flair,
+        title,
+        score: 0,
+        streak: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        status: 'waiting',
+      };
+      pushActivityFeedItem({
+        type: 'tournament_joined',
+        title: 'New Arena Contestant',
+        description: `${username} (${rating} ELO) joined ${tourney.name}!`,
+        badge: 'ARENA',
+      });
+    } else {
+      tourney.players[playerId].status = 'waiting';
+    }
+
+    if (tourney.status === 'active') {
+      runTournamentPairings(tourney);
+    }
+
+    res.json({ ok: true, tournament: tourney, player: tourney.players[playerId] });
+  });
+
+  app.post('/api/tournaments/leave', (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    const body = (req.body ?? {}) as { tournamentId?: unknown; playerId?: unknown };
+    const tournamentId = sanitizeShortString(body.tournamentId, 64);
+    const tourney = arenaTournaments.get(tournamentId);
+    if (!tourney) {
+      res.status(404).json({ error: 'Tournament not found.' });
+      return;
+    }
+    const playerId = user ? user.id : sanitizeShortString(body.playerId, 64);
+    if (playerId && tourney.players[playerId]) {
+      tourney.players[playerId].status = 'paused';
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/tournaments/custom', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      timeControlId?: unknown;
+      durationMin?: unknown;
+      prizeTitle?: unknown;
+      prizeFlair?: unknown;
+    };
+
+    const name = sanitizeShortString(body.name, 60) || "Owner's Championship Arena";
+    const tcId = typeof body.timeControlId === 'string' && QUICK_MATCH_PRESETS[body.timeControlId] ? body.timeControlId : '3_2';
+    const preset = QUICK_MATCH_PRESETS[tcId] || QUICK_MATCH_PRESETS['3_2'];
+    const durationMin = Number(body.durationMin) >= 10 && Number(body.durationMin) <= 120 ? Math.round(Number(body.durationMin)) : 30;
+    const prizeTitle = sanitizeShortString(body.prizeTitle, 40) || 'Arena Master';
+    const prizeFlair: FlairId = isValidFlair(body.prizeFlair) ? body.prizeFlair : 'tournament-champion';
+
+    const now = Date.now();
+    const id = `custom_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+    const baseMs = Math.round(preset.baseMin * 60_000);
+    const incMs = preset.incSec * 1000;
+
+    const tourney: ArenaTournament = {
+      id,
+      name,
+      type: 'custom',
+      timeControlId: tcId,
+      timeControl: { mode: 'clock', baseMs, incMs },
+      durationMin,
+      startsAt: now,
+      endsAt: now + durationMin * 60_000,
+      status: 'active',
+      createdBy: owner.username,
+      prizeTitle,
+      prizeFlair,
+      players: {
+        [owner.id]: {
+          id: owner.id,
+          username: owner.username,
+          rating: owner.rating,
+          role: 'owner',
+          flair: owner.flair,
+          title: owner.title || 'Creator',
+          score: 0,
+          streak: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          status: 'waiting',
+        },
+      },
+      activePairings: [],
+      recentResults: [],
+    };
+
+    const initialBots = [BOT_OPPONENT_PROFILES[3], BOT_OPPONENT_PROFILES[4]];
+    for (const b of initialBots) {
+      tourney.players[`bot_${b.name.toLowerCase()}`] = {
+        id: `bot_${b.name.toLowerCase()}`,
+        username: b.name,
+        rating: 1400 + b.ratingOffset,
+        flair: b.flair,
+        title: b.title,
+        score: 0,
+        streak: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        status: 'waiting',
+        isBot: true,
+      };
+    }
+
+    arenaTournaments.set(id, tourney);
+
+    activeAnnouncement = {
+      id: `ann_tourney_${id}`,
+      text: `TOURNAMENT LIVE: ${owner.username} has launched "${name}" (${durationMin}m)! Join the Arena now!`,
+      author: owner.username,
+      createdAt: now,
+    };
+    broadcastAnnouncement();
+
+    pushActivityFeedItem({
+      type: 'tournament_win',
+      title: 'Custom Tournament Launched',
+      description: `Owner ${owner.username} hosted "${name}" (${durationMin} mins, ${tcId}).`,
+      badge: 'CUSTOM',
+    });
+
+    res.json({ ok: true, tournament: tourney });
   });
 
   // ============================================================================
@@ -1450,6 +2612,308 @@ async function startServer() {
     broadcastRoomState(room, 'room:state');
     broadcastLobbyState();
     res.json({ ok: true, room: serializeRoomSnapshot(room) });
+  });
+
+  app.patch('/api/admin/users/:id/stats', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const target = usersById.get(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      rating?: unknown;
+      wins?: unknown;
+      losses?: unknown;
+      draws?: unknown;
+      eventCurrency?: unknown;
+      role?: unknown;
+      username?: unknown;
+      title?: unknown;
+      flair?: unknown;
+      unlockAll?: unknown;
+    };
+
+    if (body.rating !== undefined) {
+      const r = sanitizePlayerRating(body.rating);
+      if (r === null) {
+        res.status(400).json({ error: 'Rating must be between 100 and 4000.' });
+        return;
+      }
+      target.rating = r;
+    }
+    if (body.wins !== undefined && Number.isFinite(Number(body.wins))) {
+      target.wins = Math.max(0, Math.min(99999, Math.round(Number(body.wins))));
+    }
+    if (body.losses !== undefined && Number.isFinite(Number(body.losses))) {
+      target.losses = Math.max(0, Math.min(99999, Math.round(Number(body.losses))));
+    }
+    if (body.draws !== undefined && Number.isFinite(Number(body.draws))) {
+      target.draws = Math.max(0, Math.min(99999, Math.round(Number(body.draws))));
+    }
+    if (body.eventCurrency !== undefined && Number.isFinite(Number(body.eventCurrency))) {
+      target.eventCurrency = Math.max(0, Math.min(9999999, Math.round(Number(body.eventCurrency))));
+    }
+    if (body.role === 'owner' || body.role === 'user') {
+      if (target.usernameLower === 'hp12lolol' && body.role !== 'owner') {
+        res.status(400).json({ error: 'Primary Owner hp12lolol cannot be demoted.' });
+        return;
+      }
+      target.role = body.role;
+    }
+    if (typeof body.username === 'string' && body.username.trim()) {
+      const nextName = sanitizeShortString(body.username, 20);
+      if (nextName.length < 2) {
+        res.status(400).json({ error: 'Username must be at least 2 characters.' });
+        return;
+      }
+      const nextLower = nextName.toLowerCase();
+      const collision = usersByLower.get(nextLower);
+      if (collision && collision.id !== target.id) {
+        res.status(409).json({ error: 'Username is already taken.' });
+        return;
+      }
+      usersByLower.delete(target.usernameLower);
+      target.username = nextName;
+      target.usernameLower = nextLower;
+      usersByLower.set(nextLower, target);
+    }
+    if (typeof body.title === 'string') {
+      const cleanTitle = sanitizeShortString(body.title, 32);
+      target.title = cleanTitle;
+      if (cleanTitle && !target.unlockedItems.includes(`title:${cleanTitle}`)) {
+        target.unlockedItems.push(`title:${cleanTitle}`);
+      }
+    }
+    if (isValidFlair(body.flair)) {
+      target.flair = body.flair;
+      if (!target.unlockedItems.includes(`flair:${body.flair}`)) {
+        target.unlockedItems.push(`flair:${body.flair}`);
+      }
+    }
+    if (body.unlockAll === true) {
+      target.unlockedItems = mergeUniqueStrings(target.unlockedItems, ALL_CATALOG_ITEM_KEYS);
+    }
+
+    target.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ user: toPublicUser(target) });
+  });
+
+  app.delete('/api/admin/users/:id', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const target = usersById.get(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'owner' || target.id === owner.id) {
+      res.status(400).json({ error: 'Cannot delete an Owner account.' });
+      return;
+    }
+    usersById.delete(target.id);
+    usersByLower.delete(target.usernameLower);
+    await persistUsersToDisk();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/tournaments', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+    ensureHourlyTournament();
+    getUpcomingHourlyTournament();
+    res.json({ tournaments: Array.from(arenaTournaments.values()).sort((a, b) => b.startsAt - a.startsAt) });
+  });
+
+  app.post('/api/admin/tournaments/:id/conclude', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+    const tourney = arenaTournaments.get(req.params.id);
+    if (!tourney) {
+      res.status(404).json({ error: 'Tournament not found.' });
+      return;
+    }
+    tourney.endsAt = Date.now();
+    concludeTournament(tourney);
+    res.json({ ok: true, tournament: tourney });
+  });
+
+  app.post('/api/admin/tournaments/:id/add-bots', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+    const tourney = arenaTournaments.get(req.params.id);
+    if (!tourney) {
+      res.status(404).json({ error: 'Tournament not found.' });
+      return;
+    }
+    if (tourney.status === 'completed') {
+      res.status(400).json({ error: 'Cannot add bots to a completed tournament.' });
+      return;
+    }
+    let added = 0;
+    for (const b of BOT_OPPONENT_PROFILES) {
+      const botId = `bot_${b.name.toLowerCase()}`;
+      if (!tourney.players[botId]) {
+        tourney.players[botId] = {
+          id: botId,
+          username: b.name,
+          rating: Math.max(800, 1250 + b.ratingOffset + crypto.randomInt(0, 350)),
+          flair: b.flair,
+          title: b.title,
+          score: crypto.randomInt(0, 4),
+          streak: 0,
+          wins: crypto.randomInt(0, 2),
+          losses: 0,
+          draws: 0,
+          status: 'waiting',
+          isBot: true,
+        };
+        added++;
+        if (added >= 4) break;
+      }
+    }
+    if (tourney.status === 'active') {
+      runTournamentPairings(tourney);
+    }
+    res.json({ ok: true, added, tournament: tourney });
+  });
+
+  app.delete('/api/admin/tournaments/:id', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+    const tourney = arenaTournaments.get(req.params.id);
+    if (!tourney) {
+      res.status(404).json({ error: 'Tournament not found.' });
+      return;
+    }
+    arenaTournaments.delete(tourney.id);
+    ensureHourlyTournament();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/rooms/create-showcase', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as { mode?: unknown };
+    const mode = body.mode === 'challenge' ? 'challenge' : 'exhibition';
+    if (mode === 'challenge') {
+      const code = generateRoomCode();
+      const now = Date.now();
+      const startFen = new Chess().fen();
+      const token = generateSeatToken();
+      const room: OnlineRoom = {
+        code,
+        createdAt: now,
+        updatedAt: now,
+        isPublic: true,
+        variantLabel: 'Owner Open Challenge',
+        allowTakebacks: true,
+        startFen,
+        fen: startFen,
+        moves: [],
+        status: 'waiting',
+        result: '*',
+        resultReason: '',
+        timeControl: { mode: 'clock', baseMs: 5 * 60_000, incMs: 2000 },
+        whiteMs: 5 * 60_000,
+        blackMs: 5 * 60_000,
+        clockActive: false,
+        lastTickAt: now,
+        whiteName: owner.username,
+        blackName: 'Challenger Needed',
+        whiteUserId: owner.id,
+        blackUserId: null,
+        whiteRating: owner.rating,
+        blackRating: null,
+        whiteToken: token,
+        blackToken: null,
+        hostToken: token,
+        hostScore: 0,
+        guestScore: 0,
+        seriesRecorded: false,
+        whiteConnected: false,
+        blackConnected: false,
+        drawOfferBy: null,
+        takebackOfferBy: null,
+        rematchVotes: { w: false, b: false },
+        chat: [],
+        subscribers: new Map(),
+      };
+      appendSystemChat(room, `Owner ${owner.username} opened a 5+2 Challenge Table!`);
+      onlineRooms.set(code, room);
+      broadcastLobbyState();
+      pushActivityFeedItem({
+        type: 'tournament_joined',
+        title: 'Owner Open Challenge',
+        description: `${owner.username} (${owner.rating}) opened public challenge room ${code}!`,
+        badge: 'OWNER',
+      });
+      res.json({ ok: true, code, seat: 'w', playerToken: token, room: serializeRoomSnapshot(room) });
+      return;
+    }
+
+    const room = createShowcaseExhibitionRoom();
+    broadcastLobbyState();
+    res.json({ ok: true, code: room.code, room: serializeRoomSnapshot(room) });
+  });
+
+  app.post('/api/admin/event/airdrop', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as { amount?: unknown; announce?: unknown };
+    const amount = Math.max(10, Math.min(10000, Math.round(Number(body.amount) || 100)));
+    let count = 0;
+    for (const u of usersById.values()) {
+      if (u.banned) continue;
+      u.eventCurrency = Math.min(9999999, u.eventCurrency + amount);
+      u.updatedAt = Date.now();
+      count++;
+    }
+    await persistUsersToDisk();
+
+    if (body.announce !== false) {
+      activeAnnouncement = {
+        id: `ann_airdrop_${Date.now().toString(36)}`,
+        text: `OWNER AIRDROP: ${owner.username} gifted +${amount} Event Sparks to all ${count} players! Visit Themes & Locker to claim rewards!`,
+        author: owner.username,
+        createdAt: Date.now(),
+      };
+      broadcastAnnouncement();
+    }
+
+    pushActivityFeedItem({
+      type: 'tournament_win',
+      title: `Global Sparks Airdrop (+${amount})`,
+      description: `Owner ${owner.username} gifted +${amount} Event Sparks to all players!`,
+      badge: 'AIRDROP',
+    });
+    broadcastLobbyState();
+
+    res.json({ ok: true, count, amount });
+  });
+
+  app.post('/api/admin/activity/boost', (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const botA = BOT_OPPONENT_PROFILES[crypto.randomInt(0, BOT_OPPONENT_PROFILES.length)];
+    const botB = BOT_OPPONENT_PROFILES[(BOT_OPPONENT_PROFILES.indexOf(botA) + 3) % BOT_OPPONENT_PROFILES.length];
+    pushActivityFeedItem({
+      type: 'match_ended',
+      title: 'Blitz Arena Clash',
+      description: `${botA.name} defeated ${botB.name} in a sharp tactical miniature (${crypto.randomInt(21, 44)} moves).`,
+      badge: 'LIVE',
+    });
+    seedInitialLobbyShowcase();
+    broadcastLobbyState();
+    res.json({ ok: true, feedCount: activityFeed.length, roomsCount: onlineRooms.size });
   });
 
   app.post('/api/chess-helper', async (req: Request, res: Response) => {
@@ -1788,6 +3252,24 @@ async function startServer() {
       });
       return;
     }
+    if (authUser && room.whiteUserId === authUser.id && room.whiteToken) {
+      res.json({
+        code: room.code,
+        seat: 'w' as const,
+        playerToken: room.whiteToken,
+        room: serializeRoomSnapshot(room),
+      });
+      return;
+    }
+    if (authUser && room.blackUserId === authUser.id && room.blackToken) {
+      res.json({
+        code: room.code,
+        seat: 'b' as const,
+        playerToken: room.blackToken,
+        room: serializeRoomSnapshot(room),
+      });
+      return;
+    }
 
     let assignedSeat: SeatColor | 'spectator' = 'spectator';
     let token = '';
@@ -1813,6 +3295,9 @@ async function startServer() {
         room.status = 'playing';
         room.lastTickAt = Date.now();
         appendSystemChat(room, `${playerName} joined as ${assignedSeat === 'w' ? 'White' : 'Black'}. Match ready!`);
+        if (room.isBotRoom) {
+          scheduleBotMoveIfNeeded(room);
+        }
       }
       room.updatedAt = Date.now();
       broadcastRoomState(room, 'room:state');
@@ -2115,6 +3600,7 @@ async function startServer() {
         to?: unknown;
         promotion?: unknown;
         text?: unknown;
+        emote?: unknown;
         clientTs?: unknown;
         seconds?: unknown;
       };
@@ -2151,6 +3637,36 @@ async function startServer() {
           timestamp: Date.now(),
         });
         if (room.chat.length > 80) room.chat = room.chat.slice(-80);
+        broadcastRoomState(room, 'room:state');
+        return;
+      }
+
+      if (msg.type === 'chat:emote') {
+        const emote = sanitizeShortString(msg.emote, 32);
+        if (!emote) return;
+        const senderName = seat === 'w' ? room.whiteName : seat === 'b' ? room.blackName : 'Spectator';
+        const entry: OnlineChatEntry = {
+          id: `em_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+          senderColor: seat === 'spectator' ? 'spectator' : seat,
+          senderName,
+          text: emote,
+          timestamp: Date.now(),
+        };
+        room.chat.push(entry);
+        if (room.chat.length > 80) room.chat = room.chat.slice(-80);
+        for (const [client] of room.subscribers.entries()) {
+          if (client.readyState === WebSocket.OPEN) {
+            client.send(
+              JSON.stringify({
+                type: 'room:emote',
+                seat,
+                senderName,
+                emote,
+                chatEntry: entry,
+              })
+            );
+          }
+        }
         broadcastRoomState(room, 'room:state');
         return;
       }
@@ -2240,6 +3756,9 @@ async function startServer() {
         }
 
         broadcastRoomState(room, 'room:state');
+        if (room.status === 'playing' && room.isBotRoom) {
+          scheduleBotMoveIfNeeded(room);
+        }
         return;
       }
 
@@ -2423,6 +3942,105 @@ async function startServer() {
         lobbyChanged = true;
       }
     }
+
+    // 1. Quick Match 5-Second Bot Backfill
+    for (const [ws, sub] of lobbyClients.entries()) {
+      if (!sub.passive && sub.queueTcId && sub.joinedQueueAt && now - sub.joinedQueueAt >= 5000) {
+        const tcId = sub.queueTcId;
+        sub.queueTcId = null;
+
+        const preset = QUICK_MATCH_PRESETS[tcId] || QUICK_MATCH_PRESETS['5_0'];
+        const botTemplate = BOT_OPPONENT_PROFILES[Math.floor(Math.random() * BOT_OPPONENT_PROFILES.length)];
+        const pRating = sub.playerRating || 1200;
+        const botRating = Math.max(400, Math.min(2600, pRating + botTemplate.ratingOffset));
+        const botName = botTemplate.name;
+
+        const baseMs = Math.round(preset.baseMin * 60_000);
+        const incMs = preset.incSec * 1000;
+        const code = generateRoomCode();
+        const hostWhite = crypto.randomInt(0, 2) === 0;
+        const playerToken = generateSeatToken();
+        const botToken = generateSeatToken();
+        const startFen = new Chess().fen();
+
+        const room: OnlineRoom = {
+          code,
+          createdAt: now,
+          updatedAt: now,
+          isPublic: true,
+          variantLabel: 'Quick Match',
+          allowTakebacks: false,
+          startFen,
+          fen: startFen,
+          moves: [],
+          status: 'playing',
+          result: '*',
+          resultReason: '',
+          timeControl: { mode: preset.mode, baseMs, incMs },
+          whiteMs: baseMs,
+          blackMs: baseMs,
+          clockActive: false,
+          lastTickAt: now,
+          whiteName: hostWhite ? sub.playerName : botName,
+          blackName: hostWhite ? botName : sub.playerName,
+          whiteUserId: hostWhite ? sub.userId : null,
+          blackUserId: hostWhite ? null : sub.userId,
+          whiteRating: hostWhite ? sub.playerRating : botRating,
+          blackRating: hostWhite ? botRating : sub.playerRating,
+          whiteToken: hostWhite ? playerToken : botToken,
+          blackToken: hostWhite ? botToken : playerToken,
+          hostToken: playerToken,
+          hostScore: 0,
+          guestScore: 0,
+          seriesRecorded: false,
+          whiteConnected: true,
+          blackConnected: true,
+          drawOfferBy: null,
+          takebackOfferBy: null,
+          rematchVotes: { w: false, b: false },
+          chat: [],
+          subscribers: new Map(),
+          isBotRoom: true,
+          botColor: hostWhite ? 'b' : 'w',
+          botRating,
+          botName,
+        };
+
+        appendSystemChat(room, `Quick Match paired (${preset.baseMin}+${preset.incSec}): ${room.whiteName} vs ${room.blackName}`);
+        onlineRooms.set(code, room);
+
+        const snap = serializeRoomSnapshot(room);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'queue:matched',
+              code,
+              seat: hostWhite ? 'w' : 'b',
+              playerToken,
+              playerName: sub.playerName,
+              room: snap,
+            })
+          );
+        }
+
+        if (!hostWhite) {
+          scheduleBotMoveIfNeeded(room);
+        }
+        lobbyChanged = true;
+      }
+    }
+
+    // 2. Arena Tournaments Ticker
+    const hourly = ensureHourlyTournament();
+    if (hourly.status === 'active') {
+      runTournamentPairings(hourly);
+    }
+    for (const tourney of arenaTournaments.values()) {
+      if (tourney.id !== hourly.id && tourney.status === 'active') {
+        runTournamentPairings(tourney);
+      }
+    }
+
     if (lobbyChanged) broadcastLobbyState();
   }, 1000);
 

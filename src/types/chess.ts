@@ -3,6 +3,8 @@ export type WorkspaceSection =
   | 'play'
   | 'bots'
   | 'online'
+  | 'tournaments'
+  | 'leaderboard'
   | 'locker'
   | 'analysis'
   | 'review'
@@ -140,6 +142,7 @@ export type FlairId =
   | 'pawn-spark'
   | 'knight-crest'
   | 'tactician-flame'
+  | 'tournament-champion'
   | 'event-beginning'
   | 'supreme-architect';
 
@@ -159,6 +162,21 @@ export interface CosmeticItem {
   previewAccent?: string;
 }
 
+export interface UserPreferences {
+  soundEnabled: boolean;
+  soundVolume: number;
+  showCoordinates: boolean;
+  animationSpeed: AnimationSpeedId;
+  autoQueen: boolean;
+  showLegalMoves: boolean;
+  highlightLastMove: boolean;
+  moveInputMode: MoveInputMode;
+  premovesEnabled: boolean;
+  showEvalBar: boolean;
+  showClassificationBadges: boolean;
+  waterRippleEnabled: boolean;
+}
+
 export interface PublicUserAccount {
   id: string;
   username: string;
@@ -173,6 +191,7 @@ export interface PublicUserAccount {
   equippedBoard: BoardThemeId;
   equippedPiece: PieceThemeId;
   equippedHighlight: RippleAccentId;
+  preferences?: UserPreferences;
   unlockedItems: string[];
   eventCurrency: number;
   infiniteUnlock: boolean;
@@ -346,3 +365,92 @@ export interface ChatMessage {
   timestamp: number;
   fenContext?: string;
 }
+
+export interface TournamentPlayer {
+  id: string;
+  username: string;
+  rating: number;
+  role?: UserRole;
+  flair?: FlairId;
+  title?: string;
+  score: number;
+  streak: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  status: 'waiting' | 'playing' | 'paused';
+  currentRoomCode?: string;
+  isBot?: boolean;
+}
+
+export interface TournamentPairing {
+  roomCode: string;
+  whiteId: string;
+  whiteName: string;
+  whiteRating: number;
+  blackId: string;
+  blackName: string;
+  blackRating: number;
+  startedAt: number;
+}
+
+export interface TournamentGameResult {
+  whiteName: string;
+  blackName: string;
+  result: '1-0' | '0-1' | '1/2-1/2';
+  reason: string;
+  timestamp: number;
+}
+
+export interface ArenaTournament {
+  id: string;
+  name: string;
+  type: 'hourly' | 'custom';
+  timeControlId: string;
+  timeControl: {
+    mode: 'clock';
+    baseMs: number;
+    incMs: number;
+  };
+  durationMin: number;
+  startsAt: number;
+  endsAt: number;
+  status: 'upcoming' | 'active' | 'completed';
+  createdBy?: string;
+  prizeTitle?: string;
+  prizeFlair?: FlairId;
+  winner?: {
+    username: string;
+    score: number;
+    flair: FlairId;
+    title: string;
+  };
+  players: Record<string, TournamentPlayer>;
+  activePairings: TournamentPairing[];
+  recentResults: TournamentGameResult[];
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  id: string;
+  username: string;
+  role: UserRole;
+  rating: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  title: string;
+  flair: FlairId;
+  equippedBoard: BoardThemeId;
+  equippedPiece: PieceThemeId;
+}
+
+export interface ActivityFeedItem {
+  id: string;
+  type: 'match_ended' | 'tournament_joined' | 'tournament_win' | 'puzzle_streak' | 'bot_defeated';
+  title: string;
+  description: string;
+  timestamp: number;
+  badge?: string;
+}
+

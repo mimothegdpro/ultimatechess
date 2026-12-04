@@ -18,6 +18,7 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Trophy,
   X,
   Users,
 } from 'lucide-react';
@@ -41,6 +42,8 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'home', label: 'Home', icon: Home, group: 'primary' },
   { id: 'online', label: 'Play Online', icon: Users, group: 'primary' },
+  { id: 'tournaments', label: 'Tournaments', icon: Trophy, group: 'primary' },
+  { id: 'leaderboard', label: 'Leaderboard', icon: Crown, group: 'primary' },
   { id: 'bots', label: 'Play Bots', icon: Bot, group: 'primary' },
   { id: 'play', label: 'Custom Engine', icon: Swords, group: 'primary' },
   { id: 'locker', label: 'Themes & Locker', icon: Palette, group: 'primary' },

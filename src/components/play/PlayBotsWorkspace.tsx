@@ -584,19 +584,19 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
   const defeatedSet = new Set(user?.defeatedBots || []);
 
   return (
-    <div className="flex h-full flex-col lg:flex-row bg-[#0D0F14] overflow-hidden">
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden bg-[#0D0F14]">
       {/* Left/Center Stage: Board + Bot Speech Bubble */}
-      <div className="flex min-h-0 flex-1 flex-col p-3 sm:p-4">
-        <div className="mx-auto flex w-full max-w-[880px] flex-1 flex-col min-h-0">
+      <div className="flex w-full shrink-0 flex-col p-2.5 sm:p-4 lg:min-h-0 lg:flex-1 lg:overflow-hidden">
+        <div className="mx-auto flex w-full max-w-[880px] flex-col lg:min-h-0 lg:flex-1">
           {/* Bot Quote Strip */}
-          <div className="mb-2 flex items-center gap-2.5 rounded-lg border border-white/[0.08] bg-[#14171F] px-3 py-2">
+          <div className="mb-2 flex flex-wrap items-center gap-2.5 rounded-lg border border-white/[0.08] bg-[#14171F] px-3 py-2">
             <BotAvatarSvg variant={selectedBot.avatarVariant} accent={selectedBot.accentColor} className="h-9 w-9 shrink-0" />
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                 <span className="font-display text-xs font-bold text-zinc-100">{selectedBot.name}</span>
                 <span className="text-[11px] text-zinc-400">{selectedBot.title}</span>
               </div>
-              <p className="truncate text-xs text-zinc-300">&ldquo;{botQuote}&rdquo;</p>
+              <p className="text-xs text-zinc-300 leading-snug line-clamp-2">&ldquo;{botQuote}&rdquo;</p>
             </div>
             {rewardBanner && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200">
@@ -606,7 +606,7 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
             )}
           </div>
 
-          <div className="min-h-0 flex-1">
+          <div className="w-full shrink-0 lg:min-h-0 lg:flex-1">
             <FittedBoardFrame
               topSlot={renderSeatBar(topIsBot, orientation === 'white' ? 'b' : 'w')}
               bottomSlot={
@@ -695,7 +695,7 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
       </div>
 
       {/* Right Panel: Chess.com-style Bot Roster & Match Controls */}
-      <aside className="flex w-full lg:w-[400px] xl:w-[430px] shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-white/[0.08] bg-[#12151C] overflow-hidden">
+      <aside className="flex w-full shrink-0 flex-col border-t lg:h-full lg:w-[400px] xl:w-[430px] lg:border-t-0 lg:border-l border-white/[0.08] bg-[#12151C] lg:overflow-hidden">
         <div className="border-b border-white/[0.08] px-4 py-3 flex items-center justify-between">
           <div>
             <div className="flex items-center gap-2">
@@ -811,8 +811,30 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
           </button>
         </div>
 
+        {/* Bot Gauntlet Track Header */}
+        <div className="p-3 border-b border-white/[0.08] bg-black/20">
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="font-display font-bold text-zinc-200 flex items-center gap-1.5">
+              <Award className="h-4 w-4 text-amber-400" />
+              Bot Gauntlet (250 – 2600 ELO)
+            </span>
+            <span className="font-mono text-[11px] font-bold text-amber-300">
+              {defeatedSet.size} / {CHESS_BOTS.length} Defeated
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-white/[0.08] overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-emerald-500 via-amber-500 to-amber-400 transition-all duration-500"
+              style={{ width: `${Math.round((defeatedSet.size / CHESS_BOTS.length) * 100)}%` }}
+            />
+          </div>
+          <p className="text-[10px] text-zinc-400 mt-1.5">
+            Defeat bots in progression to earn real rating XP & +15 Event Sparks!
+          </p>
+        </div>
+
         {/* Bot Personality List */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-2">
+        <div className="p-3 space-y-2 lg:flex-1 lg:overflow-y-auto">
           {CHESS_BOTS.map((bot) => {
             const active = selectedBot.id === bot.id;
             const defeated = defeatedSet.has(bot.id);

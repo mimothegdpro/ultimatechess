@@ -7,6 +7,7 @@ import type {
   PublicUserAccount,
   RippleAccentId,
   StarterSkillTier,
+  UserPreferences,
 } from '../types/chess';
 
 export type AuthUserAccount = PublicUserAccount;
@@ -38,14 +39,56 @@ interface AuthContextValue {
     flair?: FlairId;
     title?: string;
   }) => Promise<AuthUserAccount>;
+  updatePreferences: (updates: Partial<UserPreferences>) => Promise<AuthUserAccount | null>;
   claimEventReward: (catalogKey: string) => Promise<AuthUserAccount>;
   recordBotResult: (botId: string, outcome: 'win' | 'loss' | 'draw') => Promise<void>;
   recordLocalGameResult: (outcome: 'win' | 'loss' | 'draw', opponentRating: number) => Promise<void>;
+  claimPuzzleReward: (puzzleId: string) => Promise<number>;
   refreshAccount: () => Promise<void>;
   applyUserUpdate: (nextUser: AuthUserAccount) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+const AUTH_SESSION_STORAGE_KEY = 'chess_studio_auth_session_v1';
+
+interface StoredAuthSession {
+  token: string;
+  user: AuthUserAccount;
+}
+
+function readStoredAuthSession(): StoredAuthSession | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAuthSession>;
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 0 &&
+      parsed.user &&
+      typeof parsed.user.id === 'string' &&
+      typeof parsed.user.username === 'string'
+    ) {
+      return { token: parsed.token, user: parsed.user };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAuthSession(token: string | null, user: AuthUserAccount | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token && user) {
+      window.localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify({ token, user }));
+    } else {
+      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota / privacy mode failures
+  }
+}
 
 async function parseAuthJson<T>(res: Response): Promise<T> {
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
@@ -56,10 +99,10 @@ async function parseAuthJson<T>(res: Response): Promise<T> {
 }
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Keep session token strictly in memory (no localStorage/sessionStorage token persistence)
-  const [user, setUser] = useState<AuthUserAccount | null>(null);
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const tokenRef = useRef<string | null>(null);
+  const initialSessionRef = useRef<StoredAuthSession | null>(readStoredAuthSession());
+  const [user, setUser] = useState<AuthUserAccount | null>(() => initialSessionRef.current?.user ?? null);
+  const [authToken, setAuthToken] = useState<string | null>(() => initialSessionRef.current?.token ?? null);
+  const tokenRef = useRef<string | null>(initialSessionRef.current?.token ?? null);
 
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register'>('login');
@@ -71,6 +114,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     tokenRef.current = nextToken;
     setAuthToken(nextToken);
     setUser(nextUser);
+    writeStoredAuthSession(nextToken, nextUser);
     if (!nextUser || nextUser.role !== 'owner') {
       setAdminModalOpen(false);
     }
@@ -78,6 +122,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const applyUserUpdate = useCallback((nextUser: AuthUserAccount) => {
     setUser(nextUser);
+    if (tokenRef.current) {
+      writeStoredAuthSession(tokenRef.current, nextUser);
+    }
   }, []);
 
   // Passive global announcement listener
@@ -220,12 +267,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!res.ok) return;
       const data = (await res.json()) as { user?: AuthUserAccount };
       if (data.user) {
-        setUser(data.user);
+        applyUserUpdate(data.user);
       }
     } catch {
       // keep current state on transient network failure
     }
-  }, [applyAuthSession]);
+  }, [applyAuthSession, applyUserUpdate]);
+
+  // Verify and refresh persisted account session on initial load
+  useEffect(() => {
+    if (tokenRef.current) {
+      void refreshAccount();
+    }
+  }, [refreshAccount]);
 
   const updateUsername = useCallback(
     async (nextUsername: string) => {
@@ -269,10 +323,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         body: JSON.stringify(updates),
       });
       const data = await parseAuthJson<{ user: AuthUserAccount }>(res);
-      setUser(data.user);
+      applyUserUpdate(data.user);
       return data.user;
     },
-    []
+    [applyUserUpdate]
+  );
+
+  const updatePreferences = useCallback(
+    async (updates: Partial<UserPreferences>): Promise<AuthUserAccount | null> => {
+      const activeToken = tokenRef.current;
+      if (!activeToken || Object.keys(updates).length === 0) return null;
+      try {
+        const res = await fetch('/api/auth/preferences', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeToken}`,
+          },
+          body: JSON.stringify(updates),
+        });
+        if (res.status === 401 || res.status === 403) {
+          applyAuthSession(null, null);
+          return null;
+        }
+        if (!res.ok) return null;
+        const data = (await res.json()) as { user?: AuthUserAccount };
+        if (data.user) {
+          applyUserUpdate(data.user);
+          return data.user;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+    [applyAuthSession, applyUserUpdate]
   );
 
   const claimEventReward = useCallback(async (catalogKey: string) => {
@@ -289,9 +374,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify({ catalogKey }),
     });
     const data = await parseAuthJson<{ user: AuthUserAccount }>(res);
-    setUser(data.user);
+    applyUserUpdate(data.user);
     return data.user;
-  }, []);
+  }, [applyUserUpdate]);
 
   const recordBotResult = useCallback(
     async (botId: string, outcome: 'win' | 'loss' | 'draw') => {
@@ -312,10 +397,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!res.ok) return;
       const data = (await res.json()) as { user?: AuthUserAccount };
       if (data.user) {
-        setUser(data.user);
+        applyUserUpdate(data.user);
       }
     },
-    [applyAuthSession]
+    [applyAuthSession, applyUserUpdate]
   );
 
   const recordLocalGameResult = useCallback(
@@ -337,10 +422,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!res.ok) return;
       const data = (await res.json()) as { user?: AuthUserAccount };
       if (data.user) {
-        setUser(data.user);
+        applyUserUpdate(data.user);
       }
     },
-    [applyAuthSession]
+    [applyAuthSession, applyUserUpdate]
+  );
+
+  const claimPuzzleReward = useCallback(
+    async (puzzleId: string): Promise<number> => {
+      const activeToken = tokenRef.current;
+      if (!activeToken) return 0;
+      const res = await fetch('/api/auth/puzzle-reward', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeToken}`,
+        },
+        body: JSON.stringify({ puzzleId }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        applyAuthSession(null, null);
+        return 0;
+      }
+      if (!res.ok) return 0;
+      const data = (await res.json()) as { user?: AuthUserAccount; awarded?: number };
+      if (data.user) {
+        applyUserUpdate(data.user);
+      }
+      return data.awarded || 10;
+    },
+    [applyAuthSession, applyUserUpdate]
   );
 
   return (
@@ -366,9 +477,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         continueAsGuest,
         updateUsername,
         updateCosmetics,
+        updatePreferences,
         claimEventReward,
         recordBotResult,
         recordLocalGameResult,
+        claimPuzzleReward,
         refreshAccount,
         applyUserUpdate,
       }}

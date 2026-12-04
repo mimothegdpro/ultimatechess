@@ -28,6 +28,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Sparkles,
   Swords,
   Undo2,
   Users,
@@ -145,6 +146,14 @@ interface LobbyFeedState {
   queueCounts: Record<string, number>;
   totalQueued: number;
   lobbyOnline: number;
+  activityFeed?: Array<{
+    id: string;
+    type: string;
+    title: string;
+    description: string;
+    timestamp: number;
+    badge?: string;
+  }>;
 }
 
 interface StoredSession {
@@ -209,7 +218,8 @@ const VARIANT_PRESETS = [
   },
 ];
 
-const QUICK_CHAT_PHRASES = ['Good luck!', 'Nice move', 'Well played', 'Thanks!', 'Rematch?'];
+const QUICK_CHAT_PHRASES = ['GG', 'Nice move!', 'Thinking...', 'Uh oh', 'Good luck!', 'Well played', 'Thanks!'];
+const REACTION_EMOTES = ['GG', 'Nice move!', 'Thinking...', 'Uh oh', 'Good luck!', '🔥', '🏆', '🎯'];
 
 function formatClockDisplay(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '--:--';
@@ -289,6 +299,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     queueCounts: {},
     totalQueued: 0,
     lobbyOnline: 0,
+    activityFeed: [],
   });
   const [lobbyWsConnected, setLobbyWsConnected] = useState<boolean>(false);
   const [inQueueTc, setInQueueTc] = useState<string | null>(null);
@@ -359,7 +370,9 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     }
   }, [session]);
 
-  // Handle incoming ?room=CODE invite URL
+  const [autoJoinTarget, setAutoJoinTarget] = useState<string | null>(null);
+
+  // Handle incoming ?room=CODE invite URL, Tournament match navigation, or Admin Spectate
   useEffect(() => {
     if (!initialRoomCode) return;
     const clean = initialRoomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
@@ -371,6 +384,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
         setSession(null);
         setRoom(null);
       }
+      setAutoJoinTarget(clean);
     }
     onConsumeInitialRoomCode?.();
   }, [initialRoomCode, onConsumeInitialRoomCode, session]);
@@ -500,6 +514,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
             queueCounts?: Record<string, number>;
             totalQueued?: number;
             lobbyOnline?: number;
+            activityFeed?: LobbyFeedState['activityFeed'];
             code?: string;
             seat?: SeatColor;
             playerToken?: string;
@@ -512,6 +527,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
               queueCounts: payload.queueCounts || {},
               totalQueued: payload.totalQueued || 0,
               lobbyOnline: payload.lobbyOnline || 0,
+              activityFeed: payload.activityFeed || [],
             });
           } else if (payload.type === 'queue:matched' && payload.code && payload.playerToken && payload.seat && payload.room) {
             setInQueueTc(null);
@@ -829,6 +845,13 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
       setLobbyBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!autoJoinTarget) return;
+    const code = autoJoinTarget;
+    setAutoJoinTarget(null);
+    void handleJoinRoom(code);
+  }, [autoJoinTarget]);
 
   const handleLeaveRoom = () => {
     if (
@@ -1246,7 +1269,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden bg-[#0A0B0E]">
       {/* Left Board Arena */}
-      <div className="flex min-w-0 flex-1 flex-col items-center justify-center lg:min-h-0 lg:overflow-hidden">
+      <div className="flex w-full shrink-0 flex-col items-center justify-center lg:min-w-0 lg:flex-1 lg:min-h-0 lg:overflow-hidden">
         <FittedBoardFrame
           showEvalBar={false}
           maxSizePx={960}
@@ -1799,6 +1822,9 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                             </span>
                             <span className="font-mono tabular-nums text-amber-200">{queueWaitSec}s</span>
                           </div>
+                          <p className="text-[10px] text-amber-200/80 leading-snug">
+                            Smart Backfill Active: searching for human player. If none joins within 5s, pairs with a realistic ELO-matched bot!
+                          </p>
                           <button
                             type="button"
                             onClick={() => handleToggleQuickQueue()}
@@ -1820,6 +1846,51 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                           </span>
                         </button>
                       )}
+
+                      {/* Live Activity & Tournament Feed */}
+                      <div className="rounded-lg border border-white/[0.08] bg-[#0A0B0E] p-3 space-y-2">
+                        <div className="flex items-center justify-between text-xs font-semibold text-zinc-300 border-b border-white/[0.06] pb-1.5">
+                          <span className="flex items-center gap-1.5">
+                            <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                            Live Matches & Tournament Feed
+                          </span>
+                          <span className="text-[10px] text-emerald-400 font-mono flex items-center gap-1">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-ping" />
+                            Active
+                          </span>
+                        </div>
+                        <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                          {(lobbyFeed.activityFeed && lobbyFeed.activityFeed.length > 0
+                            ? lobbyFeed.activityFeed
+                            : [
+                                {
+                                  id: 'd1',
+                                  title: 'Hourly Blitz Arena Live',
+                                  description: 'Recurring 30-minute Arena active! Join in Tournaments tab.',
+                                  badge: 'ARENA',
+                                },
+                                {
+                                  id: 'd2',
+                                  title: 'Quick Match Activity',
+                                  description: 'Alex_Chess92 defeated Viktor_G in 3+2 Blitz.',
+                                  badge: 'BLITZ',
+                                },
+                              ]
+                          ).map((item) => (
+                            <div key={item.id} className="rounded border border-white/[0.04] bg-white/[0.02] p-2 text-[11px]">
+                              <div className="flex items-center justify-between font-semibold text-zinc-200 mb-0.5">
+                                <span className="truncate">{item.title}</span>
+                                {item.badge && (
+                                  <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1 py-0.2 text-[9px] font-mono text-amber-300">
+                                    {item.badge}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-zinc-400 text-[10px] leading-snug">{item.description}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
 
                       <div className="border-t border-white/[0.07] pt-3 space-y-2">
                         <div className="font-display text-xs font-semibold text-zinc-300">
@@ -2313,6 +2384,19 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                     </div>
 
                     <div className="border-t border-white/[0.08] bg-[#0D0F14] p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] text-zinc-500 font-semibold mr-1">Reactions:</span>
+                        {REACTION_EMOTES.map((emote) => (
+                          <button
+                            key={emote}
+                            type="button"
+                            onClick={() => sendWsMessage({ type: 'chat:emote', emote })}
+                            className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 hover:scale-105 active:scale-95 transition-all whitespace-nowrap"
+                          >
+                            {emote}
+                          </button>
+                        ))}
+                      </div>
                       <div className="flex flex-wrap gap-1">
                         {QUICK_CHAT_PHRASES.map((phrase) => (
                           <button

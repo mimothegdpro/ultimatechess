@@ -112,6 +112,22 @@ export const TacticianFlameSvg: React.FC<{ className?: string }> = ({ className 
   </svg>
 );
 
+export const TournamentChampionFlairSvg: React.FC<{ className?: string }> = ({ className = 'h-3.5 w-3.5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M6 3H18V9C18 12.3 15.3 15 12 15C8.7 15 6 12.3 6 9V3Z"
+      fill="#F59E0B"
+      stroke="#FDE68A"
+      strokeWidth="1.2"
+    />
+    <path d="M6 5H3C3 7.8 4.8 9.5 6 10V5Z" fill="#D97706" />
+    <path d="M18 5H21C21 7.8 19.2 9.5 18 10V5Z" fill="#D97706" />
+    <path d="M10 15V19H14V15" stroke="#FBBF24" strokeWidth="1.5" strokeLinecap="round" />
+    <path d="M7 21H17" stroke="#FDE68A" strokeWidth="2" strokeLinecap="round" />
+    <circle cx="12" cy="8" r="1.5" fill="#FEF3C7" />
+  </svg>
+);
+
 export const FlairIcon: React.FC<{ flair?: FlairId; className?: string }> = ({
   flair = 'none',
   className,
@@ -121,6 +137,8 @@ export const FlairIcon: React.FC<{ flair?: FlairId; className?: string }> = ({
       return <SupremeArchitectCrownSvg className={className} />;
     case 'event-beginning':
       return <BeginningFlairSvg className={className} />;
+    case 'tournament-champion':
+      return <TournamentChampionFlairSvg className={className} />;
     case 'knight-crest':
       return <KnightCrestSvg className={className} />;
     case 'tactician-flame':

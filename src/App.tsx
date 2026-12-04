@@ -34,6 +34,7 @@ import {
   initializeStudioDatabase,
   loadDefaultEngineConfig,
   loadSettings,
+  loadSettingsSync,
   loadWorkspaceTabs,
   saveCollection,
   saveCustomPuzzle,
@@ -74,6 +75,8 @@ import { PlayVsStockfishWorkspace } from './components/play/PlayVsStockfishWorks
 import { PlayBotsWorkspace } from './components/play/PlayBotsWorkspace';
 import { ThemesLockerWorkspace } from './components/locker/ThemesLockerWorkspace';
 import { Online1v1Workspace } from './components/online/Online1v1Workspace';
+import { TournamentsWorkspace } from './components/tournaments/TournamentsWorkspace';
+import { LeaderboardWorkspace } from './components/leaderboard/LeaderboardWorkspace';
 import { EngineManagerWorkspace } from './components/system/EngineManagerWorkspace';
 import { DatabaseManagerWorkspace } from './components/system/DatabaseManagerWorkspace';
 import { SettingsWorkspace } from './components/system/SettingsWorkspace';
@@ -98,7 +101,7 @@ function createAnalysisTab(indexNum: number, engineConfig: EngineConfig, title?:
 }
 
 export default function App() {
-  const { user, activeAnnouncement, dismissAnnouncement } = useAuth();
+  const { user, activeAnnouncement, dismissAnnouncement, updatePreferences } = useAuth();
   const [ready, setReady] = useState(false);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('home');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
@@ -107,7 +110,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [helperDrawerOpen, setHelperDrawerOpen] = useState(false);
 
-  const [settings, setSettings] = useState<StudioSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<StudioSettings>(() => loadSettingsSync());
   const [defaultEngineConfig, setDefaultEngineConfig] = useState<EngineConfig>(DEFAULT_ENGINE_CONFIG);
   const [engineName, setEngineName] = useState<string>('Stockfish 19 Lite WASM');
 
@@ -468,35 +471,121 @@ export default function App() {
     updateActiveTab,
   ]);
 
-  const handleUpdateSettings = useCallback((updates: Partial<StudioSettings>) => {
-    setSettings((prev) => {
-      const next = { ...prev, ...updates };
-      void saveSettings(next);
-      return next;
-    });
-  }, []);
+  const handleUpdateSettings = useCallback(
+    (updates: Partial<StudioSettings>) => {
+      setSettings((prev) => {
+        const next = { ...prev, ...updates };
+        void saveSettings(next);
+        return next;
+      });
 
-  // Sync logged-in user's equipped cosmetics into local board settings
+      if (user) {
+        const prefPayload: Partial<StudioSettings> = {};
+        if (updates.soundEnabled !== undefined) prefPayload.soundEnabled = updates.soundEnabled;
+        if (updates.soundVolume !== undefined) prefPayload.soundVolume = updates.soundVolume;
+        if (updates.showCoordinates !== undefined) prefPayload.showCoordinates = updates.showCoordinates;
+        if (updates.animationSpeed !== undefined) prefPayload.animationSpeed = updates.animationSpeed;
+        if (updates.autoQueen !== undefined) prefPayload.autoQueen = updates.autoQueen;
+        if (updates.showLegalMoves !== undefined) prefPayload.showLegalMoves = updates.showLegalMoves;
+        if (updates.highlightLastMove !== undefined) prefPayload.highlightLastMove = updates.highlightLastMove;
+        if (updates.moveInputMode !== undefined) prefPayload.moveInputMode = updates.moveInputMode;
+        if (updates.premovesEnabled !== undefined) prefPayload.premovesEnabled = updates.premovesEnabled;
+        if (updates.showEvalBar !== undefined) prefPayload.showEvalBar = updates.showEvalBar;
+        if (updates.showClassificationBadges !== undefined) {
+          prefPayload.showClassificationBadges = updates.showClassificationBadges;
+        }
+        if (updates.waterRippleEnabled !== undefined) {
+          prefPayload.waterRippleEnabled = updates.waterRippleEnabled;
+        }
+        if (Object.keys(prefPayload).length > 0) {
+          void updatePreferences(prefPayload);
+        }
+      }
+    },
+    [user, updatePreferences]
+  );
+
+  // Sync logged-in user's equipped cosmetics & preferences into local board settings (and revert cosmetics on sign-out)
+  const prevSignedInIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!ready || !user) return;
+    if (!ready) return;
+    if (!user) {
+      if (prevSignedInIdRef.current !== null) {
+        prevSignedInIdRef.current = null;
+        setSettings((prev) => {
+          const next: StudioSettings = {
+            ...prev,
+            boardTheme: 'classic-green',
+            pieceTheme: 'cburnett',
+            rippleAccent: 'teal',
+          };
+          void saveSettings(next);
+          return next;
+        });
+      }
+      return;
+    }
+
+    prevSignedInIdRef.current = user.id;
+    const p = user.preferences;
     setSettings((prev) => {
-      if (
+      const sameCosmetics =
         prev.boardTheme === user.equippedBoard &&
         prev.pieceTheme === user.equippedPiece &&
-        prev.rippleAccent === user.equippedHighlight
-      ) {
+        prev.rippleAccent === user.equippedHighlight;
+
+      const samePrefs =
+        !p ||
+        (prev.soundEnabled === p.soundEnabled &&
+          prev.soundVolume === p.soundVolume &&
+          prev.showCoordinates === p.showCoordinates &&
+          prev.animationSpeed === p.animationSpeed &&
+          prev.autoQueen === p.autoQueen &&
+          prev.showLegalMoves === p.showLegalMoves &&
+          prev.highlightLastMove === p.highlightLastMove &&
+          prev.moveInputMode === p.moveInputMode &&
+          prev.premovesEnabled === p.premovesEnabled &&
+          prev.showEvalBar === p.showEvalBar &&
+          prev.showClassificationBadges === p.showClassificationBadges &&
+          prev.waterRippleEnabled === p.waterRippleEnabled);
+
+      if (sameCosmetics && samePrefs) {
         return prev;
       }
+
       const next: StudioSettings = {
         ...prev,
         boardTheme: user.equippedBoard,
         pieceTheme: user.equippedPiece,
         rippleAccent: user.equippedHighlight,
+        ...(p
+          ? {
+              soundEnabled: p.soundEnabled,
+              soundVolume: p.soundVolume,
+              showCoordinates: p.showCoordinates,
+              animationSpeed: p.animationSpeed,
+              autoQueen: p.autoQueen,
+              showLegalMoves: p.showLegalMoves,
+              highlightLastMove: p.highlightLastMove,
+              moveInputMode: p.moveInputMode,
+              premovesEnabled: p.premovesEnabled,
+              showEvalBar: p.showEvalBar,
+              showClassificationBadges: p.showClassificationBadges,
+              waterRippleEnabled: p.waterRippleEnabled,
+            }
+          : {}),
       };
       void saveSettings(next);
       return next;
     });
-  }, [ready, user?.id, user?.equippedBoard, user?.equippedPiece, user?.equippedHighlight]);
+  }, [
+    ready,
+    user?.id,
+    user?.equippedBoard,
+    user?.equippedPiece,
+    user?.equippedHighlight,
+    user?.preferences,
+  ]);
 
   const handleOpenGameInAnalysis = useCallback(
     (pgn: string, title: string, targetPly?: number) => {
@@ -775,6 +864,18 @@ export default function App() {
               />
             )}
 
+            {activeSection === 'tournaments' && (
+              <TournamentsWorkspace
+                onNavigateToRoom={(code) => {
+                  setPendingOnlineRoom(code);
+                  setActiveSection('online');
+                }}
+                onNavigate={setActiveSection}
+              />
+            )}
+
+            {activeSection === 'leaderboard' && <LeaderboardWorkspace />}
+
             {activeSection === 'analysis' && (
               <AnalysisWorkspace
                 tab={activeTab}
@@ -1007,7 +1108,13 @@ export default function App() {
         </div>
       </div>
       <AuthModal onOpenLocker={() => setActiveSection('locker')} />
-      <AdminPanelModal />
+      <AdminPanelModal
+        onSpectateRoom={(code) => {
+          setPendingOnlineRoom(code);
+          setActiveSection('online');
+        }}
+        onNavigate={(section) => setActiveSection(section)}
+      />
     </div>
   );
 }

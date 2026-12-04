@@ -13,6 +13,7 @@ import {
   Minimize2,
   Plus,
   RotateCcw,
+  Sparkles,
   Timer,
   Trash2,
   Trophy,
@@ -25,6 +26,7 @@ import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { CURATED_PUZZLES } from '../../data/puzzles';
 import { playChessSound } from '../../utils/sound';
 import { importPgnToTree, isLegalFen } from '../../utils/chessTree';
+import { useAuth } from '../../context/AuthContext';
 
 interface PuzzleCenterWorkspaceProps {
   settings: StudioSettings;
@@ -78,6 +80,8 @@ export const PuzzleCenterWorkspace: React.FC<PuzzleCenterWorkspaceProps> = ({
   onAskGeminiPuzzle,
   onOpenInAnalysis,
 }) => {
+  const { user, claimPuzzleReward } = useAuth();
+  const [sparksNotice, setSparksNotice] = useState<string | null>(null);
   const [liveImportedPuzzles, setLiveImportedPuzzles] = useState<PuzzleItem[]>([]);
   const allPuzzles = useMemo(
     () => [...liveImportedPuzzles, ...customPuzzles, ...CURATED_PUZZLES],
@@ -377,6 +381,12 @@ export const PuzzleCenterWorkspace: React.FC<PuzzleCenterWorkspaceProps> = ({
         ? [...stats.solvedIds, activePuzzle.id]
         : stats.solvedIds;
 
+    if (solved && user) {
+      void claimPuzzleReward(activePuzzle.id);
+      setSparksNotice('+10 Event Points Awarded!');
+      window.setTimeout(() => setSparksNotice(null), 4000);
+    }
+
     await onUpdateStats({
       ...stats,
       rating: Math.max(400, stats.rating + delta),
@@ -423,7 +433,7 @@ export const PuzzleCenterWorkspace: React.FC<PuzzleCenterWorkspaceProps> = ({
     if (playedUci === expectedUci || isAltMatch || isMateWin) {
       clearPendingTimers();
       playChessSound(
-        played.captured ? 'capture' : chess.inCheck() ? 'check' : 'move',
+        chess.inCheck() ? 'check' : played.captured ? 'capture' : 'move',
         settings.soundEnabled,
         settings.soundVolume
       );
@@ -467,7 +477,11 @@ export const PuzzleCenterWorkspace: React.FC<PuzzleCenterWorkspaceProps> = ({
             promotion: replyUci[4],
           });
           if (r) {
-            playChessSound(r.captured ? 'capture' : 'move', settings.soundEnabled, settings.soundVolume);
+            playChessSound(
+              replyChess.inCheck() ? 'check' : r.captured ? 'capture' : 'move',
+              settings.soundEnabled,
+              settings.soundVolume
+            );
             setCurrentFen(replyChess.fen());
             setLastMove([r.from, r.to]);
             setLastMoveMeta({ isCapture: Boolean(r.captured), isPromotion: Boolean(r.promotion) });
@@ -637,7 +651,7 @@ export const PuzzleCenterWorkspace: React.FC<PuzzleCenterWorkspaceProps> = ({
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden bg-[#0A0B0E]">
       {/* Board Stage */}
-      <div className="flex min-w-0 flex-1 flex-col items-center justify-center lg:min-h-0 lg:overflow-hidden">
+      <div className="flex w-full shrink-0 flex-col items-center justify-center lg:min-w-0 lg:flex-1 lg:min-h-0 lg:overflow-hidden">
         <FittedBoardFrame
           showEvalBar={false}
           maxSizePx={960}
@@ -716,10 +730,18 @@ export const PuzzleCenterWorkspace: React.FC<PuzzleCenterWorkspaceProps> = ({
                   </span>
                 )}
                 {status === 'solved' && (
-                  <span className="flex items-center gap-1.5 font-medium text-emerald-400">
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    Solved cleanly!
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="flex items-center gap-1.5 font-medium text-emerald-400">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      Solved cleanly!
+                    </span>
+                    {sparksNotice && (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 border border-amber-500/40 px-2 py-0.5 text-xs font-bold text-amber-300 animate-bounce">
+                        <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                        {sparksNotice}
+                      </span>
+                    )}
+                  </div>
                 )}
                 {status === 'revealed' && (
                   <span className="text-amber-300">Solution revealed. Try the next puzzle.</span>

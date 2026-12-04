@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Ban,
+  Bot,
   Crown,
+  Edit3,
+  Eye,
+  Flame,
   Gift,
   Megaphone,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -11,10 +16,20 @@ import {
   Sparkles,
   Square,
   Swords,
+  Trash2,
+  Trophy,
   Unlock,
+  Users,
   X,
+  Zap,
 } from 'lucide-react';
-import type { PublicUserAccount } from '../../types/chess';
+import type {
+  ArenaTournament,
+  FlairId,
+  PublicUserAccount,
+  UserRole,
+  WorkspaceSection,
+} from '../../types/chess';
 import { COSMETIC_CATALOG } from '../../data/cosmetics';
 import { useAuth } from '../../context/AuthContext';
 import { PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
@@ -30,7 +45,15 @@ interface AdminRoomRow {
   variantLabel: string;
 }
 
-export const AdminPanelModal: React.FC = () => {
+interface AdminPanelModalProps {
+  onSpectateRoom?: (code: string) => void;
+  onNavigate?: (section: WorkspaceSection) => void;
+}
+
+export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
+  onSpectateRoom,
+  onNavigate,
+}) => {
   const {
     user,
     authToken,
@@ -41,9 +64,10 @@ export const AdminPanelModal: React.FC = () => {
     refreshAccount,
   } = useAuth();
 
-  const [tab, setTab] = useState<'users' | 'rooms' | 'broadcast'>('users');
+  const [tab, setTab] = useState<'users' | 'tournaments' | 'rooms' | 'broadcast'>('users');
   const [users, setUsers] = useState<PublicUserAccount[]>([]);
   const [rooms, setRooms] = useState<AdminRoomRow[]>([]);
+  const [tournaments, setTournaments] = useState<ArenaTournament[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -54,22 +78,48 @@ export const AdminPanelModal: React.FC = () => {
   const [giftCustomTitle, setGiftCustomTitle] = useState<string>('');
   const [giftSparks, setGiftSparks] = useState<string>('250');
 
+  // Full User Editor drawer state
+  const [editUser, setEditUser] = useState<PublicUserAccount | null>(null);
+  const [editUsername, setEditUsername] = useState('');
+  const [editRating, setEditRating] = useState('1200');
+  const [editWins, setEditWins] = useState('0');
+  const [editLosses, setEditLosses] = useState('0');
+  const [editDraws, setEditDraws] = useState('0');
+  const [editSparks, setEditSparks] = useState('100');
+  const [editRole, setEditRole] = useState<UserRole>('user');
+  const [editTitle, setEditTitle] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Host Custom Tournament form inside Admin Panel
+  const [tourneyName, setTourneyName] = useState("Owner's Grand Arena");
+  const [tourneyTc, setTourneyTc] = useState<'1_0' | '3_2' | '10_0'>('3_2');
+  const [tourneyDuration, setTourneyDuration] = useState(30);
+  const [tourneyPrizeTitle, setTourneyPrizeTitle] = useState('Arena Master');
+  const [tourneyPrizeFlair, setTourneyPrizeFlair] = useState<FlairId>('tournament-champion');
+
+  // Broadcast & Airdrop
   const [announceMsg, setAnnounceMsg] = useState('');
+  const [airdropAmount, setAirdropAmount] = useState('150');
 
   const loadOverview = useCallback(async () => {
     if (!authToken || user?.role !== 'owner') return;
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      const data = (await res.json()) as {
+      const [overviewRes, tourneyRes] = await Promise.all([
+        fetch('/api/admin/overview', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        }),
+        fetch('/api/admin/tournaments', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        }),
+      ]);
+      const data = (await overviewRes.json()) as {
         users?: PublicUserAccount[];
         rooms?: AdminRoomRow[];
         announcement?: { id: string; text: string; author: string; createdAt: number } | null;
         error?: string;
       };
-      if (!res.ok) throw new Error(data.error || 'Failed to load admin overview.');
+      if (!overviewRes.ok) throw new Error(data.error || 'Failed to load admin overview.');
       setUsers(data.users || []);
       setRooms(data.rooms || []);
       if (data.announcement) {
@@ -78,6 +128,11 @@ export const AdminPanelModal: React.FC = () => {
       const nextElo: Record<string, string> = {};
       for (const u of data.users || []) nextElo[u.id] = String(u.rating);
       setEloDrafts(nextElo);
+
+      if (tourneyRes.ok) {
+        const tData = (await tourneyRes.json()) as { tournaments?: ArenaTournament[] };
+        setTournaments(tData.tournaments || []);
+      }
     } catch (err: unknown) {
       setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Admin error.' });
     } finally {
@@ -93,7 +148,11 @@ export const AdminPanelModal: React.FC = () => {
 
   if (!adminModalOpen || user?.role !== 'owner') return null;
 
-  const sendAdmin = async (path: string, body: Record<string, unknown>, method: 'POST' | 'PATCH' = 'POST') => {
+  const sendAdmin = async (
+    path: string,
+    body: Record<string, unknown>,
+    method: 'POST' | 'PATCH' | 'DELETE' = 'POST'
+  ) => {
     setNotice(null);
     const res = await fetch(path, {
       method,
@@ -101,12 +160,17 @@ export const AdminPanelModal: React.FC = () => {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${authToken}`,
       },
-      body: JSON.stringify(body),
+      body: method === 'DELETE' ? undefined : JSON.stringify(body),
     });
     const data = (await res.json()) as {
       ok?: boolean;
       error?: string;
+      code?: string;
+      count?: number;
+      amount?: number;
+      added?: number;
       user?: PublicUserAccount;
+      tournament?: ArenaTournament;
       announcement?: { id: string; text: string; author: string; createdAt: number } | null;
     };
     if (!res.ok) {
@@ -114,6 +178,66 @@ export const AdminPanelModal: React.FC = () => {
       return null;
     }
     return data;
+  };
+
+  const openFullEditor = (u: PublicUserAccount) => {
+    setGiftTargetUser(null);
+    setEditUser(u);
+    setEditUsername(u.username);
+    setEditRating(String(u.rating));
+    setEditWins(String(u.wins));
+    setEditLosses(String(u.losses));
+    setEditDraws(String(u.draws));
+    setEditSparks(String(u.eventCurrency));
+    setEditRole(u.role);
+    setEditTitle(u.title || '');
+  };
+
+  const handleSaveFullEditor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUser) return;
+    const res = await sendAdmin(
+      `/api/admin/users/${encodeURIComponent(editUser.id)}/stats`,
+      {
+        username: editUsername.trim(),
+        rating: Number(editRating),
+        wins: Number(editWins),
+        losses: Number(editLosses),
+        draws: Number(editDraws),
+        eventCurrency: Number(editSparks),
+        role: editRole,
+        title: editTitle.trim(),
+      },
+      'PATCH'
+    );
+    if (res) {
+      setNotice({ type: 'ok', text: `Saved profile & stats for ${editUsername.trim()}.` });
+      setEditUser(null);
+      await loadOverview();
+      if (editUser.id === user.id) await refreshAccount();
+    }
+  };
+
+  const handleUnlockAllForUser = async (u: PublicUserAccount) => {
+    const res = await sendAdmin(
+      `/api/admin/users/${encodeURIComponent(u.id)}/stats`,
+      { unlockAll: true },
+      'PATCH'
+    );
+    if (res) {
+      setNotice({ type: 'ok', text: `Unlocked ALL cosmetics in catalog for ${u.username}!` });
+      await loadOverview();
+      if (u.id === user.id) await refreshAccount();
+    }
+  };
+
+  const handleDeleteUser = async (u: PublicUserAccount) => {
+    const res = await sendAdmin(`/api/admin/users/${encodeURIComponent(u.id)}`, {}, 'DELETE');
+    if (res) {
+      setConfirmDeleteId(null);
+      setNotice({ type: 'ok', text: `Deleted account "${u.username}".` });
+      await loadOverview();
+    }
   };
 
   const handleToggleBan = async (u: PublicUserAccount) => {
@@ -156,6 +280,85 @@ export const AdminPanelModal: React.FC = () => {
       setGiftCustomTitle('');
       await loadOverview();
       if (giftTargetUser.id === user.id) await refreshAccount();
+    }
+  };
+
+  const handleCreateCustomTournament = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await sendAdmin('/api/tournaments/custom', {
+      name: tourneyName.trim(),
+      timeControlId: tourneyTc,
+      durationMin: tourneyDuration,
+      prizeTitle: tourneyPrizeTitle.trim(),
+      prizeFlair: tourneyPrizeFlair,
+    });
+    if (res) {
+      setNotice({ type: 'ok', text: `Launched "${tourneyName}" & broadcast globally!` });
+      await loadOverview();
+    }
+  };
+
+  const handleTournamentBots = async (tId: string) => {
+    const res = await sendAdmin(`/api/admin/tournaments/${encodeURIComponent(tId)}/add-bots`, {});
+    if (res) {
+      setNotice({ type: 'ok', text: `Added ${res.added ?? 4} rated challengers to tournament!` });
+      await loadOverview();
+    }
+  };
+
+  const handleTournamentConclude = async (tId: string) => {
+    const res = await sendAdmin(`/api/admin/tournaments/${encodeURIComponent(tId)}/conclude`, {});
+    if (res) {
+      setNotice({ type: 'ok', text: 'Tournament concluded and Champion crowned!' });
+      await loadOverview();
+    }
+  };
+
+  const handleTournamentDelete = async (tId: string) => {
+    const res = await sendAdmin(`/api/admin/tournaments/${encodeURIComponent(tId)}`, {}, 'DELETE');
+    if (res) {
+      setNotice({ type: 'ok', text: 'Tournament removed.' });
+      await loadOverview();
+    }
+  };
+
+  const handleCreateShowcase = async (mode: 'exhibition' | 'challenge') => {
+    const res = await sendAdmin('/api/admin/rooms/create-showcase', { mode });
+    if (res) {
+      setNotice({
+        type: 'ok',
+        text:
+          mode === 'challenge'
+            ? `Opened Owner 5+2 Challenge room ${res.code}!`
+            : `Started Live Bot Exhibition in room ${res.code}!`,
+      });
+      await loadOverview();
+      if (mode === 'challenge' && res.code && onSpectateRoom) {
+        closeAdminModal();
+        onSpectateRoom(res.code);
+      }
+    }
+  };
+
+  const handleGlobalAirdrop = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = Number(airdropAmount) || 100;
+    const res = await sendAdmin('/api/admin/event/airdrop', { amount: amt, announce: true });
+    if (res) {
+      setNotice({
+        type: 'ok',
+        text: `Airdropped +${res.amount} Event Sparks to ${res.count} accounts & announced globally!`,
+      });
+      await loadOverview();
+      await refreshAccount();
+    }
+  };
+
+  const handleBoostActivity = async () => {
+    const res = await sendAdmin('/api/admin/activity/boost', {});
+    if (res) {
+      setNotice({ type: 'ok', text: 'Spawned fresh club match activity & live lobby tables!' });
+      await loadOverview();
     }
   };
 
@@ -216,17 +419,17 @@ export const AdminPanelModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-amber-400/40 bg-[#12151D] shadow-2xl">
+      <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-amber-400/40 bg-[#12151D] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-amber-400/20 bg-gradient-to-r from-[#231B12] via-[#171822] to-[#131720] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <Crown className="h-5 w-5 text-amber-400 drop-shadow-[0_0_8px_rgba(251,191,36,0.7)]" />
             <div>
               <h2 className="font-display text-sm font-bold text-amber-100">
-                Owner Admin Control Panel
+                Owner Command Center
               </h2>
               <p className="text-[11px] text-amber-300/75">
-                Signed in as {user.username} · Full Moderation, Gifting &amp; Room Control
+                Signed in as {user.username} · Unrestricted Platform, Tournament, Economy &amp; Room Controls
               </p>
             </div>
           </div>
@@ -250,12 +453,13 @@ export const AdminPanelModal: React.FC = () => {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-2 border-b border-white/[0.08] bg-[#0F1219] px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0F1219] px-5 py-2.5">
           {(
             [
-              { id: 'users', label: `Users & Gifting (${users.length})` },
+              { id: 'users', label: `Users & Control (${users.length})` },
+              { id: 'tournaments', label: `Tournaments (${tournaments.length})` },
               { id: 'rooms', label: `Live Rooms (${rooms.length})` },
-              { id: 'broadcast', label: 'Broadcast & Owner Perks' },
+              { id: 'broadcast', label: 'Airdrops, Broadcast & Perks' },
             ] as const
           ).map((t) => (
             <button
@@ -275,13 +479,16 @@ export const AdminPanelModal: React.FC = () => {
 
         {notice && (
           <div
-            className={`mx-5 mt-3 rounded-lg border px-3 py-2 text-xs font-medium ${
+            className={`mx-5 mt-3 rounded-lg border px-3 py-2 text-xs font-medium flex items-center justify-between ${
               notice.type === 'ok'
                 ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
                 : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
             }`}
           >
-            {notice.text}
+            <span>{notice.text}</span>
+            <button type="button" onClick={() => setNotice(null)} className="text-current opacity-70 hover:opacity-100">
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
@@ -295,10 +502,137 @@ export const AdminPanelModal: React.FC = () => {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search accounts by username or email..."
+                  placeholder="Search accounts by username or title..."
                   className="w-full rounded-lg border border-white/10 bg-[#0A0C10] pl-9 pr-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400/50"
                 />
               </div>
+
+              {/* Full Account Editor Drawer */}
+              {editUser && (
+                <form
+                  onSubmit={(e) => void handleSaveFullEditor(e)}
+                  className="rounded-xl border border-sky-400/40 bg-[#121826] p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 text-xs font-bold text-sky-200">
+                      <Edit3 className="h-4 w-4" />
+                      <span>Full Account Editor: {editUser.username}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditUser(null)}
+                      className="text-xs text-zinc-400 hover:text-zinc-200"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Username</label>
+                      <input
+                        type="text"
+                        maxLength={20}
+                        value={editUsername}
+                        onChange={(e) => setEditUsername(e.target.value)}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Rating (ELO)</label>
+                      <input
+                        type="number"
+                        min={100}
+                        max={4000}
+                        value={editRating}
+                        onChange={(e) => setEditRating(e.target.value)}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 font-mono text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Event Sparks</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={9999999}
+                        value={editSparks}
+                        onChange={(e) => setEditSparks(e.target.value)}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 font-mono text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Account Role</label>
+                      <select
+                        value={editRole}
+                        onChange={(e) => setEditRole(e.target.value as UserRole)}
+                        disabled={editUser.username.toLowerCase() === 'hp12lolol'}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100 disabled:opacity-60"
+                      >
+                        <option value="user">Player (user)</option>
+                        <option value="owner">Owner (owner)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Wins</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={editWins}
+                        onChange={(e) => setEditWins(e.target.value)}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 font-mono text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Losses</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={editLosses}
+                        onChange={(e) => setEditLosses(e.target.value)}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 font-mono text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Draws</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={editDraws}
+                        onChange={(e) => setEditDraws(e.target.value)}
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 font-mono text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">Equipped Title</label>
+                      <input
+                        type="text"
+                        maxLength={32}
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        placeholder="e.g. Grandmaster"
+                        className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.08]">
+                    <button
+                      type="button"
+                      onClick={() => void handleUnlockAllForUser(editUser)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Unlock All Cosmetics (1-Click)</span>
+                    </button>
+                    <button
+                      type="submit"
+                      className="rounded-md bg-sky-500 px-4 py-1.5 text-xs font-bold text-[#07111C] hover:bg-sky-400"
+                    >
+                      Save Full Changes
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {/* Gift Drawer if selected */}
               {giftTargetUser && (
@@ -398,7 +732,8 @@ export const AdminPanelModal: React.FC = () => {
                         )}
                       </div>
                       <div className="text-[11px] text-zinc-500 tabular-nums">
-                        {u.rating} ELO · {u.wins}W / {u.losses}L / {u.draws}D · {u.infiniteUnlock ? 'INF' : u.eventCurrency} Sparks · {u.unlockedItems.length} unlocks
+                        {u.rating} ELO · {u.wins}W / {u.losses}L / {u.draws}D ·{' '}
+                        {u.infiniteUnlock ? 'INF' : u.eventCurrency} Sparks · {u.unlockedItems.length} unlocks
                       </div>
                     </div>
 
@@ -425,26 +760,59 @@ export const AdminPanelModal: React.FC = () => {
 
                       <button
                         type="button"
-                        onClick={() => setGiftTargetUser(u)}
+                        onClick={() => openFullEditor(u)}
+                        className="inline-flex items-center gap-1 rounded border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                      >
+                        <Edit3 className="h-3 w-3" />
+                        <span>Edit All</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditUser(null);
+                          setGiftTargetUser(u);
+                        }}
                         className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
                       >
                         <Gift className="h-3 w-3" />
-                        <span>Gift / Grant</span>
+                        <span>Gift</span>
                       </button>
 
                       {u.role !== 'owner' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleBan(u)}
-                          className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-semibold ${
-                            u.banned
-                              ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                              : 'border-rose-400/35 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-                          }`}
-                        >
-                          {u.banned ? <Unlock className="h-3 w-3" /> : <Ban className="h-3 w-3" />}
-                          <span>{u.banned ? 'Unban' : 'Ban'}</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleBan(u)}
+                            className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-semibold ${
+                              u.banned
+                                ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                                : 'border-rose-400/35 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                            }`}
+                          >
+                            {u.banned ? <Unlock className="h-3 w-3" /> : <Ban className="h-3 w-3" />}
+                            <span>{u.banned ? 'Unban' : 'Ban'}</span>
+                          </button>
+
+                          {confirmDeleteId === u.id ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteUser(u)}
+                              className="inline-flex items-center gap-1 rounded border border-rose-400 bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white"
+                            >
+                              Confirm Delete
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(u.id)}
+                              className="inline-flex items-center gap-1 rounded border border-white/10 bg-[#171A23] px-2 py-1 text-[11px] text-zinc-400 hover:border-rose-400/40 hover:text-rose-300"
+                              title="Delete account"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -453,8 +821,200 @@ export const AdminPanelModal: React.FC = () => {
             </div>
           )}
 
+          {tab === 'tournaments' && (
+            <div className="space-y-5">
+              {/* Inline Host Custom Tournament Form */}
+              <form
+                onSubmit={(e) => void handleCreateCustomTournament(e)}
+                className="rounded-xl border border-amber-400/35 bg-gradient-to-br from-[#231B12] via-[#171822] to-[#12141B] p-4 space-y-3"
+              >
+                <div className="flex items-center gap-2 font-display text-sm font-bold text-amber-200">
+                  <Plus className="h-4 w-4 text-amber-400" />
+                  <span>Host Custom Arena Tournament</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+                  <div className="lg:col-span-2">
+                    <label className="block text-[11px] text-zinc-400 mb-1">Tournament Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={tourneyName}
+                      onChange={(e) => setTourneyName(e.target.value)}
+                      className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">Time Control</label>
+                    <select
+                      value={tourneyTc}
+                      onChange={(e) => setTourneyTc(e.target.value as '1_0' | '3_2' | '10_0')}
+                      className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100"
+                    >
+                      <option value="1_0">1+0 Bullet</option>
+                      <option value="3_2">3+2 Blitz</option>
+                      <option value="10_0">10+0 Rapid</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">Duration</label>
+                    <select
+                      value={tourneyDuration}
+                      onChange={(e) => setTourneyDuration(Number(e.target.value))}
+                      className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100"
+                    >
+                      <option value={15}>15 Min</option>
+                      <option value={30}>30 Min</option>
+                      <option value={45}>45 Min</option>
+                      <option value={60}>60 Min</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">Prize Title</label>
+                    <input
+                      type="text"
+                      value={tourneyPrizeTitle}
+                      onChange={(e) => setTourneyPrizeTitle(e.target.value)}
+                      className="w-full rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1.5 text-zinc-100"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-[11px] text-zinc-400">Champion Flair:</span>
+                    <select
+                      value={tourneyPrizeFlair}
+                      onChange={(e) => setTourneyPrizeFlair(e.target.value as FlairId)}
+                      className="rounded border border-white/10 bg-[#0A0C10] px-2.5 py-1 text-xs text-zinc-100"
+                    >
+                      <option value="tournament-champion">Tournament Champion Trophy</option>
+                      <option value="supreme-architect">Supreme Architect Crown</option>
+                      <option value="tactician-flame">Tactician Flame</option>
+                      <option value="knight-crest">Knight Crest</option>
+                    </select>
+                  </div>
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-bold text-[#171104] hover:bg-amber-400"
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    <span>Launch &amp; Broadcast</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Tournaments List */}
+              <div className="space-y-2.5">
+                {tournaments.map((t) => {
+                  const playerCount = Object.keys(t.players).length;
+                  const topLeader = Object.values(t.players).sort((a, b) => b.score - a.score)[0];
+                  return (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-[#0D1017] p-3.5"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <Trophy className="h-4 w-4 text-amber-400" />
+                          <span className="font-display text-xs font-bold text-zinc-100">{t.name}</span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                              t.status === 'active'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : t.status === 'upcoming'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-zinc-700/40 text-zinc-400'
+                            }`}
+                          >
+                            {t.status}
+                          </span>
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                            {t.timeControlId}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400">
+                          {playerCount} players · {t.recentResults.length} finished games
+                          {topLeader ? ` · Leader: ${topLeader.username} (${topLeader.score} pts)` : ''}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onNavigate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closeAdminModal();
+                              onNavigate('tournaments');
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#1B1F2A] px-2.5 py-1 text-[11px] font-semibold text-zinc-200 hover:bg-[#232938]"
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>Open Arena</span>
+                          </button>
+                        )}
+                        {t.status !== 'completed' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleTournamentBots(t.id)}
+                            className="inline-flex items-center gap-1 rounded border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                          >
+                            <Users className="h-3 w-3" />
+                            <span>+4 Bots</span>
+                          </button>
+                        )}
+                        {t.status === 'active' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleTournamentConclude(t.id)}
+                            className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                          >
+                            <Crown className="h-3 w-3" />
+                            <span>Force Conclude</span>
+                          </button>
+                        )}
+                        {t.type === 'custom' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleTournamentDelete(t.id)}
+                            className="inline-flex items-center gap-1 rounded border border-rose-400/35 bg-rose-500/15 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {tab === 'rooms' && (
-            <div className="space-y-3">
+            <div className="space-y-4">
+              {/* Quick Owner Room Creators */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161A23] p-3.5">
+                <div className="text-xs text-zinc-300">
+                  <span className="font-semibold text-zinc-100">Instant Arena Tables:</span> Spawn a live public match or host your own Owner 5+2 Challenge table.
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateShowcase('challenge')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#81B64C] px-3 py-1.5 text-xs font-bold text-[#0C0D10] hover:bg-[#95CC5C]"
+                  >
+                    <Swords className="h-3.5 w-3.5" />
+                    <span>Open Owner 5+2 Challenge</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateShowcase('exhibition')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25"
+                  >
+                    <Bot className="h-3.5 w-3.5" />
+                    <span>Start Live Bot Exhibition</span>
+                  </button>
+                </div>
+              </div>
+
               {rooms.length === 0 ? (
                 <div className="rounded-lg border border-white/[0.08] bg-[#0D1017] p-8 text-center text-xs text-zinc-400">
                   No active online multiplayer rooms at the moment.
@@ -472,6 +1032,7 @@ export const AdminPanelModal: React.FC = () => {
                         <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">
                           {r.status}
                         </span>
+                        <span className="text-[10px] text-zinc-500">{r.variantLabel}</span>
                       </div>
                       <div className="text-xs text-zinc-300">
                         {r.whiteName} vs {r.blackName} · {r.movesCount} ply · {r.spectators} spectators
@@ -479,6 +1040,19 @@ export const AdminPanelModal: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {onSpectateRoom && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeAdminModal();
+                            onSpectateRoom(r.code);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-teal-400/35 bg-teal-500/15 px-2.5 py-1 text-[11px] font-semibold text-teal-200 hover:bg-teal-500/25"
+                        >
+                          <Eye className="h-3 w-3" />
+                          <span>Spectate / Enter</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleResetRoom(r.code)}
@@ -547,6 +1121,57 @@ export const AdminPanelModal: React.FC = () => {
                 </button>
               </div>
 
+              {/* Global Event Sparks Airdrop + Activity Boost */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <form
+                  onSubmit={(e) => void handleGlobalAirdrop(e)}
+                  className="rounded-xl border border-emerald-400/30 bg-[#0D1017] p-4 space-y-3"
+                >
+                  <div className="flex items-center gap-2 font-display text-sm font-bold text-emerald-300">
+                    <Gift className="h-4 w-4" />
+                    <span>Global Event Sparks Airdrop</span>
+                  </div>
+                  <p className="text-xs text-zinc-400">
+                    Gift bonus &quot;The Beginning&quot; Event Sparks to every active player account at once and broadcast a celebratory banner.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={10}
+                      max={10000}
+                      value={airdropAmount}
+                      onChange={(e) => setAirdropAmount(e.target.value)}
+                      className="w-28 rounded border border-white/10 bg-[#090B10] px-3 py-1.5 font-mono text-xs text-zinc-100"
+                    />
+                    <button
+                      type="submit"
+                      className="flex-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-[#07130C] hover:bg-emerald-400"
+                    >
+                      Airdrop to All Players
+                    </button>
+                  </div>
+                </form>
+
+                <div className="rounded-xl border border-sky-400/30 bg-[#0D1017] p-4 space-y-3 flex flex-col justify-between">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2 font-display text-sm font-bold text-sky-300">
+                      <Flame className="h-4 w-4" />
+                      <span>Simulate Club Activity &amp; Live Tables</span>
+                    </div>
+                    <p className="text-xs text-zinc-400">
+                      Instantly add fresh live match activity and ensure exhibition games are running in the Open Lobby.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleBoostActivity()}
+                    className="w-full rounded-lg border border-sky-400/40 bg-sky-500/20 px-4 py-2 text-xs font-bold text-sky-200 hover:bg-sky-500/30"
+                  >
+                    Trigger Live Club Activity Pulse
+                  </button>
+                </div>
+              </div>
+
               {/* Global Announcement Composer */}
               <div className="rounded-xl border border-white/[0.08] bg-[#0D1017] p-4 space-y-3">
                 <div className="flex items-center gap-2 font-display text-sm font-bold text-zinc-100">
@@ -557,12 +1182,29 @@ export const AdminPanelModal: React.FC = () => {
                   Publishes a live banner immediately across all connected Chess Studio clients.
                 </p>
 
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'ARENA LIVE: Hourly Blitz 3+2 Arena is underway! Join in the Tournaments tab!',
+                    'EVENT BONUS: Earn +10 Event Sparks per tactical puzzle & +25 per bot victory!',
+                    'OWNER CHALLENGE: Join Open Lobby to challenge the Owner live!',
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setAnnounceMsg(preset)}
+                      className="rounded border border-white/10 bg-white/[0.03] px-2.5 py-1 text-[10px] text-zinc-300 hover:border-amber-400/40 hover:text-amber-200"
+                    >
+                      {preset.split(':')[0]}
+                    </button>
+                  ))}
+                </div>
+
                 <div className="space-y-2.5">
                   <div>
                     <label className="block text-[11px] font-medium text-zinc-400 mb-1">Message</label>
                     <textarea
                       rows={3}
-                      maxLength={280}
+                      maxLength={220}
                       value={announceMsg}
                       onChange={(e) => setAnnounceMsg(e.target.value)}
                       placeholder="Write a global message for all online players..."

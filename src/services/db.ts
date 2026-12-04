@@ -175,13 +175,43 @@ export async function initializeStudioDatabase(): Promise<void> {
   }
 }
 
+const SETTINGS_LOCAL_STORAGE_KEY = 'chess_studio_settings_v1';
+
+export function loadSettingsSync(): StudioSettings {
+  if (typeof window === 'undefined') return { ...DEFAULT_SETTINGS };
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_LOCAL_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+    return { ...DEFAULT_SETTINGS, ...parsed };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
 export async function loadSettings(): Promise<StudioSettings> {
-  const db = await getDb();
-  const saved = (await db.get('kv', 'studio_settings')) as Partial<StudioSettings> | undefined;
-  return { ...DEFAULT_SETTINGS, ...(saved || {}) };
+  const local = loadSettingsSync();
+  try {
+    const db = await getDb();
+    const saved = (await db.get('kv', 'studio_settings')) as Partial<StudioSettings> | undefined;
+    if (saved) {
+      const merged = { ...DEFAULT_SETTINGS, ...saved, ...local };
+      return merged;
+    }
+  } catch {
+    // fall back to localStorage copy
+  }
+  return local;
 }
 
 export async function saveSettings(settings: StudioSettings): Promise<void> {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SETTINGS_LOCAL_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
   const db = await getDb();
   await db.put('kv', settings, 'studio_settings');
 }

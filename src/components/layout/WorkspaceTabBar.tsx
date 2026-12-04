@@ -80,7 +80,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
       </button>
 
       {/* Scrollable Tabs Strip */}
-      <div className="flex h-full min-w-0 flex-1 items-end gap-0.5 overflow-x-auto pt-1">
+      <div className="flex h-full min-w-[60px] flex-1 items-end gap-0.5 overflow-x-auto pt-1">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
           const isEditing = editingTabId === tab.id;
@@ -90,7 +90,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
               key={tab.id}
               onClick={() => !isEditing && onSelectTab(tab.id)}
               onDoubleClick={() => beginRename(tab)}
-              className={`group relative flex h-8 sm:h-9 max-w-[165px] sm:max-w-[205px] min-w-[92px] sm:min-w-[120px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t border-x border-t px-2.5 text-xs transition-colors ${
+              className={`group relative flex h-8 sm:h-9 max-w-[140px] sm:max-w-[205px] min-w-[82px] sm:min-w-[120px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t border-x border-t px-2 sm:px-2.5 text-xs transition-colors ${
                 isActive
                   ? 'border-white/[0.1] bg-[#0B0C10] text-zinc-100'
                   : 'border-transparent bg-transparent text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200'
@@ -206,7 +206,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
       </div>
 
       {/* Persistent Right Actions: Prominent Login/SignUp OR Profile + Admin + Sound + Helper */}
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
         {user ? (
           <>
             {user.role === 'owner' && (
@@ -214,7 +214,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
                 type="button"
                 onClick={openAdminModal}
                 title="Open Owner Control Panel"
-                className="flex h-8 items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-2.5 text-xs font-bold text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.25)] hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+                className="flex h-8 items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-2 sm:px-2.5 text-xs font-bold text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.25)] hover:bg-amber-500/25 whitespace-nowrap shrink-0"
               >
                 <OwnerCrownSvg className="h-3.5 w-3.5" />
                 <span className="hidden lg:inline">Admin Panel</span>
@@ -224,7 +224,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
               type="button"
               onClick={() => openAuthModal('login')}
               title="View profile, stats, and account settings"
-              className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`flex h-8 max-w-[165px] sm:max-w-none items-center gap-1.5 overflow-hidden rounded-md border px-2 sm:px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 user.role === 'owner'
                   ? 'border-amber-400/40 bg-amber-500/10 hover:border-amber-400/60'
                   : 'border-[#81B64C]/40 bg-[#81B64C]/12 hover:border-[#81B64C]/65'
@@ -241,11 +241,11 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
             </button>
           </>
         ) : (
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => openAuthModal('login')}
-              className="flex h-8 items-center gap-1.5 rounded-md border border-white/15 bg-[#1B1F27] px-3 text-xs font-semibold text-zinc-100 hover:bg-[#232834] whitespace-nowrap shrink-0"
+              className="flex h-8 items-center gap-1 rounded-md border border-white/15 bg-[#1B1F27] px-2 sm:px-3 text-[11px] sm:text-xs font-semibold text-zinc-100 hover:bg-[#232834] whitespace-nowrap shrink-0"
             >
               <LogIn className="h-3.5 w-3.5 text-[#95CC5C]" />
               <span>Log In</span>
@@ -253,7 +253,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
             <button
               type="button"
               onClick={() => openAuthModal('register')}
-              className="flex h-8 items-center gap-1.5 rounded-md bg-[#81B64C] px-3 text-xs font-bold text-[#0C0D10] shadow-sm hover:bg-[#95CC5C] whitespace-nowrap shrink-0"
+              className="flex h-8 items-center gap-1 rounded-md bg-[#81B64C] px-2 sm:px-3 text-[11px] sm:text-xs font-bold text-[#0C0D10] shadow-sm hover:bg-[#95CC5C] whitespace-nowrap shrink-0"
             >
               <UserPlus className="h-3.5 w-3.5" />
               <span>Sign Up</span>
@@ -289,7 +289,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
           type="button"
           onClick={onToggleHelper}
           title="Toggle Chess Helper"
-          className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`flex h-8 items-center gap-1.5 rounded-md border px-2 sm:px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
             helperOpen
               ? 'border-teal-400/40 bg-teal-500/15 text-teal-200'
               : 'border-white/10 bg-[#171A21] text-zinc-200 hover:border-white/20 hover:bg-[#1E222B]'

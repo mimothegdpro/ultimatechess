@@ -65,17 +65,20 @@ export function playChessSound(type: ChessSoundType, enabled: boolean, volume = 
         osc.stop(now + offset + 0.07);
       });
     } else if (type === 'check') {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(520, now);
-      osc.frequency.exponentialRampToValueAtTime(380, now + 0.14);
-      gain.gain.setValueAtTime(0.12 * vol, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.16);
+      [587.33, 440].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = idx === 0 ? 'triangle' : 'sine';
+        const t = now + idx * 0.055;
+        osc.frequency.setValueAtTime(freq, t);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.88, t + 0.12);
+        gain.gain.setValueAtTime(0.16 * vol, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.14);
+      });
     } else if (type === 'success') {
       [440, 554.37, 659.25].forEach((freq, i) => {
         const osc = ctx.createOscillator();

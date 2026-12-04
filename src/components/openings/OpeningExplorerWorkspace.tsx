@@ -175,7 +175,7 @@ export const OpeningExplorerWorkspace: React.FC<OpeningExplorerWorkspaceProps> =
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden bg-[#0A0B0E]">
-      <div className="flex min-w-0 flex-1 flex-col items-center justify-center lg:min-h-0 lg:overflow-hidden">
+      <div className="flex w-full shrink-0 flex-col items-center justify-center lg:min-w-0 lg:flex-1 lg:min-h-0 lg:overflow-hidden">
         <FittedBoardFrame
           showEvalBar={false}
           maxSizePx={960}

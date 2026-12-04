@@ -1,27 +1,36 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bot,
+  CheckCircle2,
   ChevronRight,
   Clock,
   ClipboardCheck,
   Compass,
   Crown,
+  Flame,
   GitBranch,
   Library,
   LogIn,
+  Medal,
   Palette,
   Puzzle,
+  Radio,
   Sparkles,
+  Swords,
   Trophy,
   UserPlus,
   Users,
+  Zap,
 } from 'lucide-react';
 import { CURATED_PUZZLES } from '../../data/puzzles';
 import { THE_BEGINNING_EVENT } from '../../data/cosmetics';
 import { useAuth } from '../../context/AuthContext';
-import { PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
+import { FlairIcon, OwnerRoleBadge, PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
 import type {
+  ActivityFeedItem,
+  ArenaTournament,
   GameReviewReport,
+  LeaderboardEntry,
   PuzzleStats,
   RepertoireLine,
   StoredGame,
@@ -61,6 +70,18 @@ function getCountdownParts(endsAtMs: number): {
   return { expired: false, days, hours, minutes, seconds };
 }
 
+function formatShortCountdown(msRemaining: number): string {
+  if (msRemaining <= 0) return '00:00';
+  const totalSec = Math.floor(msRemaining / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${String(mins % 60).padStart(2, '0')}m`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   tabs,
   games,
@@ -75,9 +96,68 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 }) => {
   const { user, openAuthModal, openAdminModal } = useAuth();
   const [countdown, setCountdown] = useState(() => getCountdownParts(THE_BEGINNING_EVENT.endsAtMs));
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [lobbyOnline, setLobbyOnline] = useState<number>(42);
+  const [openTablesCount, setOpenTablesCount] = useState<number>(3);
+  const [activeTournament, setActiveTournament] = useState<ArenaTournament | null>(null);
+  const [activityFeed, setActivityFeed] = useState<ActivityFeedItem[]>([]);
+  const [topPlayers, setTopPlayers] = useState<LeaderboardEntry[]>([]);
+
+  const loadLiveHub = useCallback(async () => {
+    try {
+      const [tourneyRes, lobbyRes, feedRes, lbRes] = await Promise.all([
+        fetch('/api/tournaments'),
+        fetch('/api/online/rooms'),
+        fetch('/api/activity-feed'),
+        fetch('/api/leaderboard'),
+      ]);
+
+      if (tourneyRes.ok) {
+        const tData = (await tourneyRes.json()) as {
+          active?: ArenaTournament[];
+          upcoming?: ArenaTournament[];
+        };
+        setActiveTournament(tData.active?.[0] || tData.upcoming?.[0] || null);
+      }
+      if (lobbyRes.ok) {
+        const lData = (await lobbyRes.json()) as {
+          lobbyOnline?: number;
+          rooms?: unknown[];
+        };
+        if (typeof lData.lobbyOnline === 'number') setLobbyOnline(lData.lobbyOnline);
+        if (Array.isArray(lData.rooms)) setOpenTablesCount(lData.rooms.length);
+      }
+      if (feedRes.ok) {
+        const fData = (await feedRes.json()) as { feed?: ActivityFeedItem[] };
+        if (fData.feed) setActivityFeed(fData.feed.slice(0, 6));
+      }
+      if (lbRes.ok) {
+        const lbData = (await lbRes.json()) as {
+          leaderboard?: LeaderboardEntry[];
+          clubMasters?: LeaderboardEntry[];
+        };
+        const merged = [...(lbData.leaderboard || []), ...(lbData.clubMasters || [])]
+          .sort((a, b) => b.rating - a.rating)
+          .slice(0, 5)
+          .map((e, i) => ({ ...e, rank: i + 1 }));
+        setTopPlayers(merged);
+      }
+    } catch {
+      // ignore transient poll failures
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLiveHub();
+    const poll = window.setInterval(() => void loadLiveHub(), 12_000);
+    return () => window.clearInterval(poll);
+  }, [loadLiveHub]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
       setCountdown(getCountdownParts(THE_BEGINNING_EVENT.endsAtMs));
     }, 1000);
     return () => window.clearInterval(id);
@@ -92,11 +172,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     .sort((a, b) => a.correct / a.attempts - b.correct / b.attempts)[0];
 
   const unreviewedGame = games.find((g) => !g.reviewed);
+  const defeatedBotCount = user?.defeatedBots.length ?? 0;
 
   return (
     <div className="h-full overflow-y-auto bg-[#16181C] p-4 sm:p-6 lg:p-8">
       <div className="mx-auto max-w-6xl space-y-6">
-        {/* Chess.com-Inspired Hero + Obvious Onboarding / Account Card */}
+        {/* Chess.com-Inspired Hero + Account Card */}
         <section className="rounded-lg border border-white/[0.08] bg-gradient-to-br from-[#1E2229] via-[#181B21] to-[#14171C] p-5 sm:p-6">
           <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
             <div className="space-y-2 max-w-2xl">
@@ -115,7 +196,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-400">
                     Record: {user.wins}W / {user.losses}L / {user.draws}D · Bots defeated:{' '}
-                    {user.defeatedBots.length}/7 · Event Sparks:{' '}
+                    {defeatedBotCount}/7 · Event Sparks:{' '}
                     <span className="font-mono font-semibold text-amber-300 tabular-nums">
                       {user.role === 'owner' && user.infiniteUnlock ? 'INFINITE' : user.eventCurrency}
                     </span>
@@ -127,7 +208,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     Play Chess Online &amp; Train Against Stockfish
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-400">
-                    Create a free account to pick your starting ELO (400–1600), claim limited launch rewards, and save match stats—or play immediately as a guest.
+                    Join hourly Blitz Arenas, battle 7 rated personality bots, solve daily tactical puzzles for Event Sparks, or compete on the global leaderboard.
                   </p>
                 </>
               )}
@@ -139,20 +220,28 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <>
                   <button
                     type="button"
-                    onClick={() => onNavigate('locker')}
+                    onClick={() => onNavigate('online')}
                     className="flex h-10 items-center gap-2 rounded-md bg-[#81B64C] px-4 text-xs font-bold text-[#0C0D10] hover:bg-[#95CC5C] whitespace-nowrap"
                   >
-                    <Palette className="h-4 w-4" />
-                    <span>Open Themes &amp; Locker</span>
+                    <Zap className="h-4 w-4" />
+                    <span>Quick Play Online</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('locker')}
+                    className="flex h-10 items-center gap-2 rounded-md border border-white/15 bg-[#232730] px-4 text-xs font-semibold text-zinc-100 hover:bg-[#2C313D] whitespace-nowrap"
+                  >
+                    <Palette className="h-4 w-4 text-sky-300" />
+                    <span>Themes &amp; Locker</span>
                   </button>
                   {user.role === 'owner' && (
                     <button
                       type="button"
                       onClick={openAdminModal}
-                      className="flex h-10 items-center gap-2 rounded-md border border-amber-400/50 bg-amber-500/15 px-4 text-xs font-bold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
+                      className="flex h-10 items-center gap-2 rounded-md border border-amber-400/50 bg-amber-500/15 px-4 text-xs font-bold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap shadow-[0_0_15px_rgba(245,158,11,0.2)]"
                     >
                       <Crown className="h-4 w-4" />
-                      <span>Owner Admin Panel</span>
+                      <span>Owner Command Center</span>
                     </button>
                   )}
                 </>
@@ -180,7 +269,85 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         </section>
 
-        {/* Limited-Time Event Banner: 'The Beginning' (30 Days Only -> Jan 2, 2027) */}
+        {/* Live Presence & Active Arena Tournament Strip */}
+        <section className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+          {/* Live Online Pulse */}
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-emerald-500/30 bg-gradient-to-r from-emerald-500/10 via-[#181C23] to-[#161920] px-4 py-3.5">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-400/35 bg-emerald-500/15 text-emerald-300">
+                <Radio className="h-5 w-5 animate-pulse" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-display text-sm font-bold text-zinc-100 tabular-nums">
+                    {lobbyOnline} Players Online
+                  </span>
+                  <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
+                </div>
+                <p className="text-[11px] text-zinc-400 tabular-nums">
+                  {openTablesCount} live lobby tables · Instant 5s Smart Pairing
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('online')}
+              className="shrink-0 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25"
+            >
+              Open Lobby
+            </button>
+          </div>
+
+          {/* Active Arena Tournament Card */}
+          <div className="lg:col-span-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-amber-500/35 bg-gradient-to-r from-[#211C15] via-[#1B1D25] to-[#151820] px-4 py-3.5">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-500/15 text-amber-300">
+                <Trophy className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+                    {activeTournament?.status === 'active' ? 'Live Arena' : 'Next Arena'}
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {activeTournament?.timeControlId || '3+2'} ·{' '}
+                    {activeTournament ? Object.keys(activeTournament.players).length : 3} contestants
+                  </span>
+                </div>
+                <div className="truncate font-display text-sm font-bold text-zinc-100 mt-0.5">
+                  {activeTournament?.name || 'Hourly Blitz Arena (3+2)'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              {activeTournament && (
+                <div className="rounded border border-white/[0.08] bg-black/40 px-2.5 py-1 text-right">
+                  <div className="text-[9px] uppercase text-zinc-400">
+                    {activeTournament.status === 'upcoming' ? 'Starts In' : 'Ends In'}
+                  </div>
+                  <div className="font-mono text-sm font-bold text-amber-300 tabular-nums">
+                    {formatShortCountdown(
+                      (activeTournament.status === 'upcoming'
+                        ? activeTournament.startsAt
+                        : activeTournament.endsAt) - nowMs
+                    )}
+                  </div>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('tournaments')}
+                className="flex items-center gap-1.5 rounded-md bg-amber-500 px-3.5 py-2 text-xs font-bold text-[#171104] hover:bg-amber-400 whitespace-nowrap"
+              >
+                <Swords className="h-3.5 w-3.5" />
+                <span>Enter Arena</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Limited-Time Event Banner: 'The Beginning' */}
         <section className="relative overflow-hidden rounded-lg border border-amber-400/35 bg-gradient-to-r from-[#231B12] via-[#1C1814] to-[#191B22] p-4 sm:p-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
             <div className="space-y-1.5">
@@ -197,12 +364,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 The Beginning
               </h2>
               <p className="text-xs text-zinc-300 max-w-2xl">
-                Unlock limited-edition legacy cosmetics before the 30-day timer expires: Founder&apos;s Golden Board, &apos;Genesis&apos; Piece Trail, &apos;The Beginning&apos; Animated Flair, and Day One / Pioneer / Genesis Grandmaster titles.
+                Earn Event Sparks from Puzzles (+10), Bot Gauntlet (+25), Online Wins (+30), and Arena Championships (+50) to unlock limited-edition legacy boards, piece trails, flairs, and titles!
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 shrink-0">
-              {/* Live Countdown Timer */}
               <div className="flex items-center gap-1.5 rounded-md border border-amber-400/30 bg-[#11100E] px-3 py-2">
                 <Clock className="h-4 w-4 text-amber-300 shrink-0 mr-1" />
                 {countdown.expired ? (
@@ -211,26 +377,18 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   </span>
                 ) : (
                   <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-                    <div className="text-center">
-                      <div className="text-sm font-bold text-amber-200">{countdown.days}d</div>
+                    <div className="text-sm font-bold text-amber-200">{countdown.days}d</div>
+                    <span className="text-zinc-600">:</span>
+                    <div className="text-sm font-bold text-amber-200">
+                      {String(countdown.hours).padStart(2, '0')}h
                     </div>
                     <span className="text-zinc-600">:</span>
-                    <div className="text-center">
-                      <div className="text-sm font-bold text-amber-200">
-                        {String(countdown.hours).padStart(2, '0')}h
-                      </div>
+                    <div className="text-sm font-bold text-amber-200">
+                      {String(countdown.minutes).padStart(2, '0')}m
                     </div>
                     <span className="text-zinc-600">:</span>
-                    <div className="text-center">
-                      <div className="text-sm font-bold text-amber-200">
-                        {String(countdown.minutes).padStart(2, '0')}m
-                      </div>
-                    </div>
-                    <span className="text-zinc-600">:</span>
-                    <div className="text-center">
-                      <div className="text-sm font-bold text-amber-300">
-                        {String(countdown.seconds).padStart(2, '0')}s
-                      </div>
+                    <div className="text-sm font-bold text-amber-300">
+                      {String(countdown.seconds).padStart(2, '0')}s
                     </div>
                   </div>
                 )}
@@ -248,8 +406,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         </section>
 
-        {/* 4 Chess.com-Style Quick-Play Mode Cards */}
-        <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {/* 6 Quick-Play & Competitive Mode Cards */}
+        <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <button
             type="button"
             onClick={() => onNavigate('online')}
@@ -261,10 +419,29 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </div>
               <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-[#95CC5C]" />
             </div>
-            <div className="mt-4">
+            <div className="mt-3">
               <div className="font-display text-sm font-bold text-zinc-100">Play Online</div>
               <p className="mt-1 text-xs text-zinc-400">
-                Real-time 1v1 lobby, quick-match queue, and shareable invite room codes.
+                Quick Match with 5s smart backfill, live spectator tables, emotes &amp; room codes.
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('tournaments')}
+            className="group flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#1E2127] p-4 text-left transition-colors hover:border-amber-400/60 hover:bg-[#242830]"
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-md bg-amber-500/18 text-amber-300">
+                <Trophy className="h-5 w-5" />
+              </div>
+              <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-300" />
+            </div>
+            <div className="mt-3">
+              <div className="font-display text-sm font-bold text-zinc-100">Arena Tournaments</div>
+              <p className="mt-1 text-xs text-zinc-400">
+                Automated hourly 3+2 Arenas with fire streak bonuses &amp; Champion Flairs.
               </p>
             </div>
           </button>
@@ -272,7 +449,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('bots')}
-            className="group flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#1E2127] p-4 text-left transition-colors hover:border-[#81B64C]/60 hover:bg-[#242830]"
+            className="group flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#1E2127] p-4 text-left transition-colors hover:border-emerald-400/60 hover:bg-[#242830]"
           >
             <div className="flex items-start justify-between">
               <div className="flex h-10 w-10 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-300">
@@ -280,10 +457,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </div>
               <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-emerald-300" />
             </div>
-            <div className="mt-4">
-              <div className="font-display text-sm font-bold text-zinc-100">Play Bots</div>
+            <div className="mt-3">
+              <div className="font-display text-sm font-bold text-zinc-100">Bot Gauntlet</div>
               <p className="mt-1 text-xs text-zinc-400">
-                Battle Martin (250) up to Stockfish Master (2550) powered by local Stockfish.
+                Beat bots from Martin (250) to Stockfish Master (2550) to earn Sparks &amp; badges.
               </p>
             </div>
           </button>
@@ -294,15 +471,34 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             className="group flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#1E2127] p-4 text-left transition-colors hover:border-amber-400/50 hover:bg-[#242830]"
           >
             <div className="flex items-start justify-between">
-              <div className="flex h-10 w-10 items-center justify-center rounded-md bg-amber-500/15 text-amber-300">
+              <div className="flex h-10 w-10 items-center justify-center rounded-md bg-orange-500/15 text-orange-300">
                 <Puzzle className="h-5 w-5" />
               </div>
-              <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-300" />
+              <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-orange-300" />
             </div>
-            <div className="mt-4">
-              <div className="font-display text-sm font-bold text-zinc-100">Puzzles &amp; Train</div>
+            <div className="mt-3">
+              <div className="font-display text-sm font-bold text-zinc-100">Puzzles &amp; Rush</div>
               <p className="mt-1 text-xs text-zinc-400">
-                Tactical Rush, Endgame Lab, and spaced-repetition opening drills.
+                Solve Mate-in-1/2, Forks &amp; Pins to earn +10 Event Sparks per solve.
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('leaderboard')}
+            className="group flex flex-col justify-between rounded-lg border border-white/[0.08] bg-[#1E2127] p-4 text-left transition-colors hover:border-yellow-400/50 hover:bg-[#242830]"
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-md bg-yellow-500/15 text-yellow-300">
+                <Crown className="h-5 w-5" />
+              </div>
+              <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-yellow-300" />
+            </div>
+            <div className="mt-3">
+              <div className="font-display text-sm font-bold text-zinc-100">Global Leaderboard</div>
+              <p className="mt-1 text-xs text-zinc-400">
+                Climb the ELO rankings, showcase your Flairs, and chase #1 on the podium.
               </p>
             </div>
           </button>
@@ -318,13 +514,197 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </div>
               <ChevronRight className="h-4 w-4 text-zinc-500 transition-transform group-hover:translate-x-0.5 group-hover:text-sky-300" />
             </div>
-            <div className="mt-4">
-              <div className="font-display text-sm font-bold text-zinc-100">Customize</div>
+            <div className="mt-3">
+              <div className="font-display text-sm font-bold text-zinc-100">Themes &amp; Locker</div>
               <p className="mt-1 text-xs text-zinc-400">
-                Equip board skins, piece styles, move trails, animated flairs, and titles.
+                Equip custom SVG piece sets (Staunton, Neo, Alpha, Royal Gold) &amp; board skins.
               </p>
             </div>
           </button>
+        </section>
+
+        {/* Live Community & Progression Hub (3 Columns) */}
+        <section className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+          {/* Column 1: Live Club Activity Feed */}
+          <div className="rounded-lg border border-white/[0.08] bg-[#1B1E24] p-4 space-y-3 flex flex-col">
+            <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
+              <div className="flex items-center gap-2">
+                <Flame className="h-4 w-4 text-amber-400" />
+                <h2 className="font-display text-sm font-bold text-zinc-100">Live Club Feed</h2>
+              </div>
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-ping" />
+                LIVE
+              </span>
+            </div>
+            <div className="space-y-2 flex-1">
+              {activityFeed.length === 0 ? (
+                <div className="text-xs text-zinc-500 py-4 text-center">Loading club matches...</div>
+              ) : (
+                activityFeed.slice(0, 4).map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-md border border-white/[0.06] bg-[#13151A] p-2.5 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-zinc-200">
+                        {item.title}
+                      </span>
+                      {item.badge && (
+                        <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-300">
+                          {item.badge}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-400 leading-snug">{item.description}</p>
+                  </div>
+                ))
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('online')}
+              className="w-full rounded border border-white/[0.08] bg-[#13151A] py-1.5 text-[11px] font-semibold text-zinc-300 hover:border-[#81B64C]/40 hover:text-[#95CC5C]"
+            >
+              Watch Live Tables in Lobby
+            </button>
+          </div>
+
+          {/* Column 2: Top Leaderboard Preview */}
+          <div className="rounded-lg border border-white/[0.08] bg-[#1B1E24] p-4 space-y-3 flex flex-col">
+            <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
+              <div className="flex items-center gap-2">
+                <Medal className="h-4 w-4 text-amber-400" />
+                <h2 className="font-display text-sm font-bold text-zinc-100">Top Club Ratings</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('leaderboard')}
+                className="text-xs font-medium text-[#95CC5C] hover:underline"
+              >
+                Full Table
+              </button>
+            </div>
+            <div className="space-y-1.5 flex-1">
+              {topPlayers.map((p) => {
+                const isOwnerRow = p.role === 'owner';
+                return (
+                  <div
+                    key={p.id}
+                    className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-xs ${
+                      isOwnerRow
+                        ? 'border-amber-400/35 bg-amber-500/[0.08]'
+                        : 'border-white/[0.06] bg-[#13151A]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-5 font-mono text-[11px] font-bold ${
+                          p.rank === 1
+                            ? 'text-amber-400'
+                            : p.rank === 2
+                              ? 'text-zinc-300'
+                              : p.rank === 3
+                                ? 'text-amber-600'
+                                : 'text-zinc-500'
+                        }`}
+                      >
+                        #{p.rank}
+                      </span>
+                      <span className={`truncate font-semibold ${isOwnerRow ? 'text-amber-300' : 'text-zinc-100'}`}>
+                        {p.username}
+                      </span>
+                      {isOwnerRow && <OwnerRoleBadge compact />}
+                      {p.flair && <FlairIcon flair={p.flair} className="h-3.5 w-3.5 shrink-0" />}
+                    </div>
+                    <span className="font-mono font-bold text-amber-300 tabular-nums shrink-0 ml-2">
+                      {p.rating}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('leaderboard')}
+              className="w-full rounded border border-white/[0.08] bg-[#13151A] py-1.5 text-[11px] font-semibold text-zinc-300 hover:border-amber-400/40 hover:text-amber-200"
+            >
+              View Global Leaderboard
+            </button>
+          </div>
+
+          {/* Column 3: Solo Progression & Event Missions */}
+          <div className="rounded-lg border border-white/[0.08] bg-[#1B1E24] p-4 space-y-3 flex flex-col">
+            <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-amber-400" />
+                <h2 className="font-display text-sm font-bold text-zinc-100">
+                  24/7 Solo Progression
+                </h2>
+              </div>
+              <span className="font-mono text-[11px] text-amber-300 font-bold">
+                {user ? (user.role === 'owner' && user.infiniteUnlock ? 'INF' : `${user.eventCurrency} ⚡`) : 'Guest'}
+              </span>
+            </div>
+
+            {/* Bot Gauntlet Bar */}
+            <div className="rounded-md border border-white/[0.06] bg-[#13151A] p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-zinc-200">Bot Gauntlet Progress</span>
+                <span className="font-mono text-emerald-400 font-bold tabular-nums">
+                  {defeatedBotCount} / 7 Bots
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#81B64C] to-emerald-400 transition-all"
+                  style={{ width: `${Math.min(100, Math.round((defeatedBotCount / 7) * 100))}%` }}
+                />
+              </div>
+              <p className="text-[10px] text-zinc-400">
+                Defeat Martin (250) through Stockfish Master (2550) in order!
+              </p>
+            </div>
+
+            {/* Event Missions */}
+            <div className="space-y-1.5 flex-1">
+              <button
+                type="button"
+                onClick={() => onNavigate('puzzles')}
+                className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-amber-400/40"
+              >
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className={`h-3.5 w-3.5 ${puzzleStats.solvedIds.length > 0 ? 'text-emerald-400' : 'text-zinc-600'}`} />
+                  <span className="text-xs text-zinc-200">Solve Tactical Puzzles</span>
+                </div>
+                <span className="font-mono text-[11px] font-bold text-amber-300">+10 ⚡</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('bots')}
+                className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-emerald-400/40"
+              >
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className={`h-3.5 w-3.5 ${defeatedBotCount > 0 ? 'text-emerald-400' : 'text-zinc-600'}`} />
+                  <span className="text-xs text-zinc-200">Defeat a Gauntlet Bot</span>
+                </div>
+                <span className="font-mono text-[11px] font-bold text-emerald-300">+25 ⚡</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('tournaments')}
+                className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-amber-400/40"
+              >
+                <div className="flex items-center gap-2">
+                  <Trophy className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="text-xs text-zinc-200">Win Hourly Blitz Arena</span>
+                </div>
+                <span className="font-mono text-[11px] font-bold text-amber-300">+50 ⚡</span>
+              </button>
+            </div>
+          </div>
         </section>
 
         {/* Metrics Strip */}

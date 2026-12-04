@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Clock, Crown, Lock, Palette, Shield, Sparkles, Star } from 'lucide-react';
+import { Check, Clock, Crown, Lock, Palette, RotateCcw, Shield, Sparkles, Star } from 'lucide-react';
 import type {
   BoardThemeId,
   CosmeticCategory,
@@ -21,6 +21,22 @@ interface ThemesLockerWorkspaceProps {
 
 type LockerTab = 'all-event' | CosmeticCategory;
 
+const DEFAULT_CATEGORY_IDS: Record<CosmeticCategory, string> = {
+  board: 'classic-green',
+  piece: 'cburnett',
+  highlight: 'teal',
+  flair: 'none',
+  title: '',
+};
+
+const DEFAULT_CATEGORY_LABELS: Record<CosmeticCategory, string> = {
+  board: 'Default Board (Classic Green)',
+  piece: 'Default Pieces (Cburnett)',
+  highlight: 'Default Trail (Emerald)',
+  flair: 'No Flair',
+  title: 'No Title',
+};
+
 function formatEventCountdown(endsAtMs: number, nowMs: number) {
   const diff = Math.max(0, endsAtMs - nowMs);
   const days = Math.floor(diff / (1000 * 60 * 60 * 24));
@@ -40,7 +56,7 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
   const [previewBoard, setPreviewBoard] = useState<BoardThemeId>(settings.boardTheme);
   const [previewPiece, setPreviewPiece] = useState<PieceThemeId>(settings.pieceTheme);
   const [previewHighlight, setPreviewHighlight] = useState<RippleAccentId>(settings.rippleAccent);
-  const [previewFlair, setPreviewFlair] = useState<FlairId>(user?.flair || 'pawn-spark');
+  const [previewFlair, setPreviewFlair] = useState<FlairId>(user?.flair || 'none');
   const [previewTitle, setPreviewTitle] = useState<string>(user?.title || '');
   const [rippleCounter, setRippleCounter] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -61,6 +77,9 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
     if (user) {
       setPreviewFlair(user.flair);
       setPreviewTitle(user.title);
+    } else {
+      setPreviewFlair('none');
+      setPreviewTitle('');
     }
   }, [user]);
 
@@ -94,6 +113,31 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
     }
   };
 
+  const isDefaultItem = (item: CosmeticItem): boolean =>
+    DEFAULT_CATEGORY_IDS[item.category] === item.id;
+
+  const isCategoryCustomEquipped = (category: CosmeticCategory): boolean => {
+    switch (category) {
+      case 'board':
+        return settings.boardTheme !== 'classic-green';
+      case 'piece':
+        return settings.pieceTheme !== 'cburnett';
+      case 'highlight':
+        return settings.rippleAccent !== 'teal';
+      case 'flair':
+        return Boolean(user && user.flair !== 'none');
+      case 'title':
+        return Boolean(user && user.title !== '');
+    }
+  };
+
+  const hasAnyCustomEquipped =
+    isCategoryCustomEquipped('board') ||
+    isCategoryCustomEquipped('piece') ||
+    isCategoryCustomEquipped('highlight') ||
+    isCategoryCustomEquipped('flair') ||
+    isCategoryCustomEquipped('title');
+
   const handlePreviewItem = (item: CosmeticItem) => {
     if (item.category === 'board') setPreviewBoard(item.id as BoardThemeId);
     if (item.category === 'piece') setPreviewPiece(item.id as PieceThemeId);
@@ -116,6 +160,8 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
     if (!user) {
       if (item.category === 'flair' || item.category === 'title' || item.availability !== 'free') {
         openAuthModal('login');
+      } else {
+        setFeedback({ type: 'ok', text: `Applied ${item.name}` });
       }
       return;
     }
@@ -132,6 +178,86 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Item is locked for this account.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleUnequipCategory = async (category: CosmeticCategory) => {
+    setFeedback(null);
+    const defaultId = DEFAULT_CATEGORY_IDS[category];
+
+    if (category === 'board') {
+      setPreviewBoard('classic-green');
+      onUpdateSettings({ boardTheme: 'classic-green' });
+    } else if (category === 'piece') {
+      setPreviewPiece('cburnett');
+      onUpdateSettings({ pieceTheme: 'cburnett' });
+    } else if (category === 'highlight') {
+      setPreviewHighlight('teal');
+      onUpdateSettings({ rippleAccent: 'teal' });
+    } else if (category === 'flair') {
+      setPreviewFlair('none');
+    } else if (category === 'title') {
+      setPreviewTitle('');
+    }
+
+    if (!user) {
+      setFeedback({ type: 'ok', text: `Reset to ${DEFAULT_CATEGORY_LABELS[category]}` });
+      return;
+    }
+
+    setBusyKey(`reset:${category}`);
+    try {
+      if (category === 'board') await updateCosmetics({ equippedBoard: defaultId as BoardThemeId });
+      if (category === 'piece') await updateCosmetics({ equippedPiece: defaultId as PieceThemeId });
+      if (category === 'highlight') await updateCosmetics({ equippedHighlight: defaultId as RippleAccentId });
+      if (category === 'flair') await updateCosmetics({ flair: 'none' });
+      if (category === 'title') await updateCosmetics({ title: '' });
+      setFeedback({ type: 'ok', text: `Reset to ${DEFAULT_CATEGORY_LABELS[category]}` });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not reset cosmetic.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleResetAllDefaults = async () => {
+    setFeedback(null);
+    setPreviewBoard('classic-green');
+    setPreviewPiece('cburnett');
+    setPreviewHighlight('teal');
+    setPreviewFlair('none');
+    setPreviewTitle('');
+    onUpdateSettings({
+      boardTheme: 'classic-green',
+      pieceTheme: 'cburnett',
+      rippleAccent: 'teal',
+    });
+
+    if (!user) {
+      setFeedback({ type: 'ok', text: 'Reset board, pieces, and move trails to clean default look.' });
+      return;
+    }
+
+    setBusyKey('reset:all');
+    try {
+      await updateCosmetics({
+        equippedBoard: 'classic-green',
+        equippedPiece: 'cburnett',
+        equippedHighlight: 'teal',
+        flair: 'none',
+        title: '',
+      });
+      setFeedback({ type: 'ok', text: 'All skins, flairs, and titles reset to clean defaults.' });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not reset all cosmetics.',
       });
     } finally {
       setBusyKey(null);
@@ -235,38 +361,71 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left: Category Tabs & Item Cards */}
           <div className="lg:col-span-7 space-y-4">
-            <div className="flex flex-wrap gap-1.5 rounded-lg border border-white/[0.08] bg-[#13161E] p-1.5">
-              {(
-                [
-                  { id: 'board', label: 'Board Skins' },
-                  { id: 'piece', label: 'Piece Styles' },
-                  { id: 'highlight', label: 'Move Trails' },
-                  { id: 'flair', label: 'Flairs' },
-                  { id: 'title', label: 'Titles' },
-                  { id: 'all-event', label: 'The Beginning Event' },
-                ] as Array<{ id: LockerTab; label: string }>
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                    activeTab === tab.id
-                      ? tab.id === 'all-event'
-                        ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
-                        : 'bg-emerald-500 text-[#09120D]'
-                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#13161E] p-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'board', label: 'Board Skins' },
+                    { id: 'piece', label: 'Piece Styles' },
+                    { id: 'highlight', label: 'Move Trails' },
+                    { id: 'flair', label: 'Flairs' },
+                    { id: 'title', label: 'Titles' },
+                    { id: 'all-event', label: 'The Beginning Event' },
+                  ] as Array<{ id: LockerTab; label: string }>
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      activeTab === tab.id
+                        ? tab.id === 'all-event'
+                          ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+                          : 'bg-emerald-500 text-[#09120D]'
+                        : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                disabled={!hasAnyCustomEquipped || busyKey === 'reset:all'}
+                onClick={() => void handleResetAllDefaults()}
+                title="Unequip all custom skins, flairs, and titles"
+                className="inline-flex items-center gap-1.5 rounded-md border border-white/12 bg-[#1A1E29] px-2.5 py-1.5 text-[11px] font-semibold text-zinc-200 transition-colors hover:border-white/25 hover:bg-[#232836] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RotateCcw className="h-3 w-3 text-zinc-400" />
+                <span>Reset All to Default</span>
+              </button>
             </div>
+
+            {activeTab !== 'all-event' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#11141B] px-3.5 py-2.5 text-xs">
+                <span className="text-zinc-400">
+                  {isCategoryCustomEquipped(activeTab)
+                    ? 'Custom style currently equipped in this category.'
+                    : `Using clean default (${DEFAULT_CATEGORY_LABELS[activeTab]}).`}
+                </span>
+                <button
+                  type="button"
+                  disabled={!isCategoryCustomEquipped(activeTab) || busyKey === `reset:${activeTab}`}
+                  onClick={() => void handleUnequipCategory(activeTab)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#191D27] px-2.5 py-1 text-[11px] font-semibold text-zinc-100 hover:border-emerald-400/40 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Default / None</span>
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {visibleItems.map((item) => {
                 const owned = isUnlocked(item);
                 const equipped = isEquipped(item);
+                const isDefault = isDefaultItem(item);
                 const isOwnerItem = item.availability === 'owner-only';
                 const isEventItem = item.availability === 'event-beginning';
                 const eventLockedForever = isEventItem && countdown.expired && !owned;
@@ -314,11 +473,13 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
                               {item.name}
                             </div>
                             <div className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
-                              {isOwnerItem
-                                ? 'Owner Exclusive'
-                                : isEventItem
-                                  ? 'The Beginning · 30-Day Limited'
-                                  : 'Standard'}
+                              {isDefault
+                                ? 'Default / Clean Look'
+                                : isOwnerItem
+                                  ? 'Owner Exclusive'
+                                  : isEventItem
+                                    ? 'The Beginning · 30-Day Limited'
+                                    : 'Standard'}
                             </div>
                           </div>
                         </div>
@@ -344,18 +505,30 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
                       </button>
 
                       {owned ? (
-                        <button
-                          type="button"
-                          disabled={equipped || busyKey === item.catalogKey}
-                          onClick={() => void handleEquip(item)}
-                          className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
-                            equipped
-                              ? 'bg-emerald-500/20 text-emerald-300 cursor-default'
-                              : 'bg-emerald-500 text-[#09120D] hover:bg-emerald-400'
-                          }`}
-                        >
-                          {equipped ? 'Equipped' : 'Equip'}
-                        </button>
+                        equipped && !isDefault ? (
+                          <button
+                            type="button"
+                            disabled={busyKey === `reset:${item.category}`}
+                            onClick={() => void handleUnequipCategory(item.category)}
+                            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-[#1B1F29] px-3 py-1 text-xs font-semibold text-zinc-200 transition-colors hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Unequip</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={equipped || busyKey === item.catalogKey}
+                            onClick={() => void handleEquip(item)}
+                            className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
+                              equipped
+                                ? 'bg-emerald-500/20 text-emerald-300 cursor-default'
+                                : 'bg-emerald-500 text-[#09120D] hover:bg-emerald-400'
+                            }`}
+                          >
+                            {equipped ? (isDefault ? 'Active Default' : 'Equipped') : isDefault ? 'Use Default' : 'Equip'}
+                          </button>
+                        )
                       ) : isOwnerItem ? (
                         <span className="inline-flex items-center gap-1 rounded bg-purple-500/15 border border-purple-400/30 px-2 py-1 text-[10px] font-semibold text-purple-200">
                           <Shield className="h-3 w-3" />
