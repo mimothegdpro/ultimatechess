@@ -1,33 +1,52 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Chess } from 'chess.js';
 import {
   Award,
   Bot,
   Check,
   CheckCircle2,
+  Crown,
+  Flame,
   FlipVertical2,
   Lightbulb,
+  Lock,
   Microscope,
   Play,
+  PlaySquare,
   RotateCcw,
   Save,
   Sparkles,
   Swords,
   Undo2,
 } from 'lucide-react';
-import type { BotProfile, MoveTree, StudioSettings } from '../../types/chess';
+import type {
+  BotProfile,
+  ChessVariantId,
+  MatchHistoryEntry,
+  MoveTree,
+  StudioSettings,
+} from '../../types/chess';
 import { CHESS_BOTS } from '../../data/bots';
+import { BOSS_GAUNTLET_STAGES, type BossStageProfile } from '../../data/bossGauntlet';
 import { identifyOpeningByMoves } from '../../data/openings';
 import { playEngine } from '../../services/stockfishService';
 import { addMoveToTree, createTreeFromFen, exportTreeToPgn, INITIAL_FEN } from '../../utils/chessTree';
 import { getMaterialSummary } from '../../utils/material';
 import { playChessSound } from '../../utils/sound';
+import {
+  CHESS_VARIANTS,
+  applyVariantMove,
+  generateChess960Fen,
+  getVariantMeta,
+  parseFenState,
+  pickVariantBotMove,
+} from '../../utils/variants';
 import { useAuth } from '../../context/AuthContext';
 import { ChessBoardStage } from '../board/ChessBoardStage';
 import { ChessPieceSvg } from '../board/ChessPieceSvg';
 import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { BoardThemeQuickButton } from '../board/BoardThemePopover';
 import { PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
+import { MatchReplayModal } from '../replay/MatchReplayModal';
 
 interface PlayBotsWorkspaceProps {
   settings: StudioSettings;
@@ -47,6 +66,44 @@ interface BotMoveRecord {
   captured?: string;
   flags?: string;
   fen: string;
+}
+
+function buildSafePgnString(
+  startFen: string,
+  whiteName: string,
+  blackName: string,
+  result: string,
+  eventName: string,
+  variant: ChessVariantId,
+  moves: BotMoveRecord[]
+): string {
+  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+  const headers = [
+    `[Event "${eventName.replace(/"/g, '')}"]`,
+    `[Site "Chess Studio"]`,
+    `[Date "${dateStr}"]`,
+    `[White "${whiteName.replace(/"/g, '')}"]`,
+    `[Black "${blackName.replace(/"/g, '')}"]`,
+    `[Result "${result}"]`,
+  ];
+  if (variant !== 'standard') {
+    headers.push(`[Variant "${getVariantMeta(variant).label}"]`);
+  }
+  if (startFen !== INITIAL_FEN) {
+    headers.push(`[SetUp "1"]`);
+    headers.push(`[FEN "${startFen}"]`);
+  }
+  const tokens: string[] = [];
+  let num = 1;
+  for (let i = 0; i < moves.length; i++) {
+    if (i % 2 === 0) tokens.push(`${num}. ${moves[i].san}`);
+    else {
+      tokens.push(moves[i].san);
+      num += 1;
+    }
+  }
+  tokens.push(result);
+  return `${headers.join('\n')}\n\n${tokens.join(' ')}`;
 }
 
 export const BotAvatarSvg: React.FC<{ variant: BotProfile['avatarVariant']; accent: string; className?: string }> = ({
@@ -138,14 +195,27 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
   onSaveToLibrary,
   onOpenLocker,
 }) => {
-  const { user, openAuthModal, recordBotResult } = useAuth();
+  const { user, authToken, openAuthModal, recordBotResult, refreshAccount } = useAuth();
+  const [rosterMode, setRosterMode] = useState<'classic' | 'boss'>('classic');
+  const [selectedVariant, setSelectedVariant] = useState<ChessVariantId>('standard');
   const [selectedBot, setSelectedBot] = useState<BotProfile>(CHESS_BOTS[1]); // Emir 800 default
+  const [selectedBoss, setSelectedBoss] = useState<BossStageProfile>(BOSS_GAUNTLET_STAGES[0]);
   const [sideChoice, setSideChoice] = useState<'white' | 'black' | 'random'>('white');
+
+  // Active match tracking
+  const [matchMode, setMatchMode] = useState<'classic' | 'boss'>('classic');
+  const [matchBot, setMatchBot] = useState<BotProfile>(CHESS_BOTS[1]);
+  const [matchBoss, setMatchBoss] = useState<BossStageProfile | null>(null);
+  const [matchVariant, setMatchVariant] = useState<ChessVariantId>('standard');
+  const [matchStartFen, setMatchStartFen] = useState<string>(INITIAL_FEN);
+
   const [playerColor, setPlayerColor] = useState<'w' | 'b'>('w');
   const [orientation, setOrientation] = useState<'white' | 'black'>('white');
 
   const [currentFen, setCurrentFen] = useState<string>(INITIAL_FEN);
   const [moves, setMoves] = useState<BotMoveRecord[]>([]);
+  const [checksCount, setChecksCount] = useState<{ w: number; b: number }>({ w: 0, b: 0 });
+  const [explosionSquares, setExplosionSquares] = useState<string[]>([]);
   const [lastMove, setLastMove] = useState<[string, string] | null>(null);
   const [lastMoveMeta, setLastMoveMeta] = useState<{
     isCapture?: boolean;
@@ -163,16 +233,22 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
   const [premoveResetKey, setPremoveResetKey] = useState(0);
+  const [completedReplay, setCompletedReplay] = useState<MatchHistoryEntry | null>(null);
+  const [replayOpen, setReplayOpen] = useState(false);
 
   const epochRef = useRef(0);
   const resultSubmittedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
 
   const botColor: 'w' | 'b' = playerColor === 'w' ? 'b' : 'w';
+  const displayedOpponent: BotProfile = gameStatus === 'idle' ? (rosterMode === 'boss' ? selectedBoss : selectedBot) : matchBot;
+  const displayedVariant: ChessVariantId =
+    gameStatus === 'idle' ? (rosterMode === 'boss' ? selectedBoss.variant : selectedVariant) : matchVariant;
+  const bossCleared = user?.bossStageCleared ?? 0;
 
   const currentTurn = useMemo<'w' | 'b'>(() => {
     try {
-      return new Chess(currentFen).turn();
+      return parseFenState(currentFen).turn;
     } catch {
       return 'w';
     }
@@ -180,59 +256,154 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
 
   const displayFen = useMemo(() => {
     if (previewIdx === null) return currentFen;
-    if (previewIdx < 0) return INITIAL_FEN;
+    if (previewIdx < 0) return matchStartFen;
     return moves[previewIdx]?.fen || currentFen;
-  }, [previewIdx, moves, currentFen]);
+  }, [previewIdx, moves, currentFen, matchStartFen]);
 
   const material = useMemo(() => getMaterialSummary(displayFen), [displayFen]);
   const opening = useMemo(() => identifyOpeningByMoves(moves.map((m) => m.san)), [moves]);
 
   const submitOutcome = useCallback(
-    async (res: '1-0' | '0-1' | '1/2-1/2') => {
+    async (
+      res: '1-0' | '0-1' | '1/2-1/2',
+      finalMoves: BotMoveRecord[],
+      reasonText: string
+    ) => {
       if (resultSubmittedRef.current) return;
       resultSubmittedRef.current = true;
       const didWin = (res === '1-0' && playerColor === 'w') || (res === '0-1' && playerColor === 'b');
       const outcome: 'win' | 'loss' | 'draw' = res === '1/2-1/2' ? 'draw' : didWin ? 'win' : 'loss';
-      setBotQuote(didWin ? selectedBot.loseQuote : selectedBot.winQuote);
+      setBotQuote(didWin ? matchBot.loseQuote : matchBot.winQuote);
 
-      if (user) {
-        await recordBotResult(selectedBot.id, outcome);
-        const awarded = outcome === 'win' ? 15 : outcome === 'draw' ? 8 : 3;
-        setRewardBanner(`+${awarded} Launch Sparks earned!`);
-      }
-    },
-    [playerColor, selectedBot, user, recordBotResult]
-  );
+      const whiteName =
+        playerColor === 'w'
+          ? user?.username || 'Player'
+          : matchBoss
+            ? `${matchBoss.name} (Boss ${matchBoss.stage})`
+            : `${matchBot.name} (${matchBot.elo})`;
+      const blackName =
+        playerColor === 'b'
+          ? user?.username || 'Player'
+          : matchBoss
+            ? `${matchBoss.name} (Boss ${matchBoss.stage})`
+            : `${matchBot.name} (${matchBot.elo})`;
 
-  const checkGameEnd = useCallback(
-    (chess: Chess) => {
-      if (!chess.isGameOver()) return false;
-      let res: '1-0' | '0-1' | '1/2-1/2' = '1/2-1/2';
-      let reason = 'Draw';
-      if (chess.isCheckmate()) {
-        res = chess.turn() === 'w' ? '0-1' : '1-0';
-        reason = chess.turn() === 'w' ? 'Black wins by checkmate' : 'White wins by checkmate';
-      } else if (chess.isStalemate()) {
-        reason = 'Draw by stalemate';
-      } else if (chess.isThreefoldRepetition()) {
-        reason = 'Draw by threefold repetition';
-      } else if (chess.isInsufficientMaterial()) {
-        reason = 'Draw by insufficient material';
-      } else {
-        reason = 'Draw by 50-move rule';
+      const pgnText = buildSafePgnString(
+        matchStartFen,
+        whiteName,
+        blackName,
+        res,
+        matchBoss ? `Boss Gauntlet Stage ${matchBoss.stage}` : `Play Bots vs ${matchBot.name}`,
+        matchVariant,
+        finalMoves
+      );
+
+      setCompletedReplay({
+        id: `local_replay_${Date.now().toString(36)}`,
+        playedAt: Date.now(),
+        mode: matchMode === 'boss' ? 'boss' : 'bot',
+        variant: matchVariant,
+        variantLabel: matchBoss ? `Boss ${matchBoss.stage}: ${matchBoss.name}` : getVariantMeta(matchVariant).label,
+        whiteName,
+        blackName,
+        whiteRating: playerColor === 'w' ? user?.rating ?? null : matchBot.elo,
+        blackRating: playerColor === 'b' ? user?.rating ?? null : matchBot.elo,
+        playerColor,
+        result: res,
+        resultReason: reasonText,
+        startFen: matchStartFen,
+        pgn: pgnText,
+        moves: finalMoves,
+      });
+
+      if (!user || !authToken) return;
+
+      if (matchMode === 'boss' && matchBoss) {
+        try {
+          const resp = await fetch('/api/boss/result', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              stageId: matchBoss.id,
+              outcome,
+              playerColor,
+              resultReason: reasonText,
+              startFen: matchStartFen,
+              pgn: pgnText,
+              moves: finalMoves,
+            }),
+          });
+          const data = (await resp.json()) as {
+            sparksAwarded?: number;
+            unlockedReward?: string | null;
+          };
+          if (resp.ok) {
+            const sparks = data.sparksAwarded ?? (outcome === 'win' ? matchBoss.rewardSparks : 8);
+            setRewardBanner(
+              data.unlockedReward
+                ? `+${sparks} Sparks · Unlocked ${matchBoss.rewardLabel || data.unlockedReward}!`
+                : `+${sparks} Gauntlet Sparks earned!`
+            );
+            await refreshAccount();
+          }
+        } catch {
+          // ignore network errors
+        }
+        return;
       }
-      setGameStatus('ended');
-      setGameResult(res);
-      setResultReason(reason);
-      setBotThinking(false);
-      void submitOutcome(res);
-      return true;
+
+      await recordBotResult(matchBot.id, outcome);
+      if (finalMoves.length > 0) {
+        try {
+          await fetch('/api/match-history', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              mode: 'bot',
+              variant: matchVariant,
+              variantLabel: `${getVariantMeta(matchVariant).shortLabel} vs ${matchBot.name}`,
+              whiteName,
+              blackName,
+              whiteRating: playerColor === 'w' ? user.rating : matchBot.elo,
+              blackRating: playerColor === 'b' ? user.rating : matchBot.elo,
+              playerColor,
+              result: res,
+              resultReason: reasonText,
+              startFen: matchStartFen,
+              pgn: pgnText,
+              moves: finalMoves,
+            }),
+          });
+          await refreshAccount();
+        } catch {
+          // ignore history sync error
+        }
+      }
+      const awarded = outcome === 'win' ? 15 : outcome === 'draw' ? 8 : 3;
+      setRewardBanner(`+${awarded} Launch Sparks earned!`);
     },
-    [submitOutcome]
+    [
+      playerColor,
+      matchBot,
+      matchBoss,
+      matchMode,
+      matchVariant,
+      matchStartFen,
+      user,
+      authToken,
+      recordBotResult,
+      refreshAccount,
+    ]
   );
 
   const startMatchWithBot = useCallback(
-    (bot: BotProfile, chosenSide?: 'white' | 'black' | 'random') => {
+    (bot: BotProfile, chosenSide?: 'white' | 'black' | 'random', bossStage?: BossStageProfile | null) => {
       epochRef.current += 1;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
@@ -244,26 +415,49 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
       const color: 'w' | 'b' =
         side === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : side === 'white' ? 'w' : 'b';
 
-      setSelectedBot(bot);
+      const targetBoss = bossStage ?? null;
+      const targetMode: 'classic' | 'boss' = targetBoss ? 'boss' : 'classic';
+      const targetVariant: ChessVariantId = targetBoss ? targetBoss.variant : selectedVariant;
+      const initFen = targetVariant === 'chess960' ? generateChess960Fen() : INITIAL_FEN;
+
+      if (targetBoss) {
+        setSelectedBoss(targetBoss);
+      } else {
+        setSelectedBot(bot);
+      }
+      setMatchMode(targetMode);
+      setMatchBot(bot);
+      setMatchBoss(targetBoss);
+      setMatchVariant(targetVariant);
+      setMatchStartFen(initFen);
+
       setPlayerColor(color);
       setOrientation(color === 'w' ? 'white' : 'black');
-      setCurrentFen(INITIAL_FEN);
+      setCurrentFen(initFen);
       setMoves([]);
+      setChecksCount({ w: 0, b: 0 });
+      setExplosionSquares([]);
       setLastMove(null);
       setLastMoveMeta({});
       setGameStatus('playing');
       setGameResult('*');
       setResultReason('');
-      setBotQuote(`Match started! ${bot.tagline} is ready.`);
+      setBotQuote(
+        targetBoss
+          ? `Stage ${targetBoss.stage} Boss (${getVariantMeta(targetVariant).shortLabel}): ${targetBoss.tagline}`
+          : `${getVariantMeta(targetVariant).shortLabel} Match started! ${bot.tagline} is ready.`
+      );
       setBotThinking(false);
       setHintMoveUci(undefined);
       setRewardBanner(null);
       setSaveNotice(null);
       setPreviewIdx(null);
+      setCompletedReplay(null);
+      setReplayOpen(false);
       setPremoveResetKey((k) => k + 1);
       resultSubmittedRef.current = false;
     },
-    [sideChoice]
+    [sideChoice, selectedVariant]
   );
 
   useEffect(() => {
@@ -274,7 +468,7 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
     };
   }, []);
 
-  // Bot turn execution using fixed Stockfish browser worker
+  // Bot turn execution (Stockfish WASM for Standard Chess, Variant Engine for Chess960/KOTH/3-Check/Atomic)
   useEffect(() => {
     if (gameStatus !== 'playing' || currentTurn !== botColor) return;
     const myEpoch = epochRef.current;
@@ -282,135 +476,153 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
 
     const runBotTurn = async () => {
       await new Promise<void>((resolve) => {
-        timerRef.current = window.setTimeout(resolve, selectedBot.moveDelayMs);
+        timerRef.current = window.setTimeout(resolve, matchBot.moveDelayMs);
       });
       if (myEpoch !== epochRef.current) return;
 
-      let chosenUci: string | null = null;
-      // Opening variety for move 0 if bot plays White
-      if (moves.length === 0 && selectedBot.openingLines.length > 0) {
-        chosenUci =
-          selectedBot.openingLines[Math.floor(Math.random() * selectedBot.openingLines.length)];
-      } else {
-        try {
-          const depthCap =
-            selectedBot.elo <= 400
-              ? 4
-              : selectedBot.elo <= 900
-                ? 6
-                : selectedBot.elo <= 1300
-                  ? 9
-                  : selectedBot.elo <= 1700
-                    ? 11
-                    : selectedBot.elo <= 2000
-                      ? 13
-                      : 15;
-          const res = await playEngine.getBestMoveForPlay(currentFen, {
-            elo: selectedBot.elo,
-            timeMode: 'depth',
-            depth: depthCap,
-          });
-          chosenUci = res?.bestMoveUci ?? null;
-        } catch {
-          chosenUci = null;
+      let chosenMove: { from: string; to: string; promotion?: string } | null = null;
+
+      if (matchVariant === 'standard') {
+        let chosenUci: string | null = null;
+        if (moves.length === 0 && matchBot.openingLines.length > 0) {
+          chosenUci =
+            matchBot.openingLines[Math.floor(Math.random() * matchBot.openingLines.length)];
+        } else {
+          try {
+            const depthCap =
+              matchBot.elo <= 400
+                ? 4
+                : matchBot.elo <= 900
+                  ? 6
+                  : matchBot.elo <= 1300
+                    ? 9
+                    : matchBot.elo <= 1700
+                      ? 11
+                      : matchBot.elo <= 2000
+                        ? 13
+                        : 15;
+            const res = await playEngine.getBestMoveForPlay(currentFen, {
+              elo: matchBot.elo,
+              timeMode: 'depth',
+              depth: depthCap,
+            });
+            chosenUci = res?.bestMoveUci ?? null;
+          } catch {
+            chosenUci = null;
+          }
+        }
+        if (chosenUci && chosenUci.length >= 4) {
+          chosenMove = {
+            from: chosenUci.slice(0, 2),
+            to: chosenUci.slice(2, 4),
+            promotion: chosenUci[4] || undefined,
+          };
         }
       }
 
       if (myEpoch !== epochRef.current) return;
 
-      const c = new Chess(currentFen);
-      let played = null;
-      if (chosenUci && chosenUci.length >= 4) {
-        try {
-          played = c.move({
-            from: chosenUci.slice(0, 2),
-            to: chosenUci.slice(2, 4),
-            promotion: chosenUci[4] || undefined,
+      let applied = chosenMove
+        ? applyVariantMove(currentFen, chosenMove, matchVariant, {
+            startFen: matchStartFen,
+            checksCount,
+          })
+        : null;
+
+      if (!applied) {
+        const fallbackMove = pickVariantBotMove(currentFen, matchVariant, matchBot.elo, {
+          startFen: matchStartFen,
+          checksCount,
+        });
+        if (fallbackMove) {
+          applied = applyVariantMove(currentFen, fallbackMove, matchVariant, {
+            startFen: matchStartFen,
+            checksCount,
           });
-        } catch {
-          played = null;
-        }
-      }
-      if (!played) {
-        const legal = c.moves({ verbose: true });
-        if (legal.length > 0) {
-          const pick = legal[Math.floor(Math.random() * legal.length)];
-          played = c.move(pick);
         }
       }
 
       setBotThinking(false);
-      if (!played || myEpoch !== epochRef.current) return;
+      if (!applied || myEpoch !== epochRef.current) return;
 
-      const isCastle = Boolean(played.flags?.includes('k') || played.flags?.includes('q'));
+      const isCastle = Boolean(applied.flags?.includes('k') || applied.flags?.includes('q'));
       playChessSound(
-        c.inCheck()
+        applied.inCheck
           ? 'check'
           : isCastle
             ? 'castle'
-            : played.promotion
+            : applied.promotion
               ? 'promote'
-              : played.captured
+              : applied.captured
                 ? 'capture'
                 : 'move',
         settings.soundEnabled,
         settings.soundVolume
       );
 
-      if (c.inCheck()) {
+      if (applied.explodedSquares.length > 0) {
+        setBotQuote('Boom! Atomic blast cleared adjacent pieces!');
+      } else if (applied.inCheck) {
         setBotQuote('Check! Keep your king safe.');
-      } else if (played.captured) {
+      } else if (applied.captured) {
         setBotQuote('Nice exchange—let us see how the board opens up.');
       }
 
       const rec: BotMoveRecord = {
-        san: played.san,
-        uci: `${played.from}${played.to}${played.promotion ?? ''}`,
-        from: played.from,
-        to: played.to,
-        promotion: played.promotion,
-        captured: played.captured,
-        flags: played.flags,
-        fen: c.fen(),
+        san: applied.san,
+        uci: applied.uci,
+        from: applied.from,
+        to: applied.to,
+        promotion: applied.promotion,
+        captured: applied.captured,
+        flags: applied.flags,
+        fen: applied.fen,
       };
-      setMoves((prev) => [...prev, rec]);
-      setCurrentFen(c.fen());
-      setLastMove([played.from, played.to]);
+      const nextMoves = [...moves, rec];
+      setMoves(nextMoves);
+      setCurrentFen(applied.fen);
+      setChecksCount(applied.checksCount);
+      setExplosionSquares(applied.explodedSquares);
+      setLastMove([applied.from, applied.to]);
       setLastMoveMeta({
-        isCapture: Boolean(played.captured),
-        isPromotion: Boolean(played.promotion),
+        isCapture: Boolean(applied.captured),
+        isPromotion: Boolean(applied.promotion),
         isCastle,
       });
       setPreviewIdx(null);
-      checkGameEnd(c);
+
+      if (applied.gameOver && applied.result !== '*') {
+        setGameStatus('ended');
+        setGameResult(applied.result);
+        setResultReason(applied.resultReason || 'Game over');
+        void submitOutcome(applied.result, nextMoves, applied.resultReason || 'Game over');
+      }
     };
 
     void runBotTurn();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameStatus, currentTurn, botColor, currentFen]);
+  }, [gameStatus, currentTurn, botColor, currentFen, matchVariant]);
 
   const handlePlayerMove = (move: { from: string; to: string; promotion?: string }) => {
     if (gameStatus !== 'playing' || botThinking || currentTurn !== playerColor || previewIdx !== null) {
       return;
     }
-    const c = new Chess(currentFen);
-    let played;
-    try {
-      played = c.move(move);
-    } catch {
-      return;
-    }
-    if (!played) return;
 
-    const isCastle = Boolean(played.flags?.includes('k') || played.flags?.includes('q'));
+    const applied = applyVariantMove(currentFen, move, matchVariant, {
+      startFen: matchStartFen,
+      checksCount,
+    });
+    if (!applied) return;
+
+    const isCastle = Boolean(applied.flags?.includes('k') || applied.flags?.includes('q'));
     playChessSound(
-      c.inCheck()
+      applied.inCheck
         ? 'check'
         : isCastle
           ? 'castle'
-          : played.promotion
+          : applied.promotion
             ? 'promote'
-            : played.captured
+            : applied.captured
               ? 'capture'
               : 'move',
       settings.soundEnabled,
@@ -418,26 +630,36 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
     );
 
     const rec: BotMoveRecord = {
-      san: played.san,
-      uci: `${played.from}${played.to}${played.promotion ?? ''}`,
-      from: played.from,
-      to: played.to,
-      promotion: played.promotion,
-      captured: played.captured,
-      flags: played.flags,
-      fen: c.fen(),
+      san: applied.san,
+      uci: applied.uci,
+      from: applied.from,
+      to: applied.to,
+      promotion: applied.promotion,
+      captured: applied.captured,
+      flags: applied.flags,
+      fen: applied.fen,
     };
-    setMoves((prev) => [...prev, rec]);
-    setCurrentFen(c.fen());
-    setLastMove([played.from, played.to]);
+    const nextMoves = [...moves, rec];
+    setMoves(nextMoves);
+    setCurrentFen(applied.fen);
+    setChecksCount(applied.checksCount);
+    setExplosionSquares(applied.explodedSquares);
+    setLastMove([applied.from, applied.to]);
     setLastMoveMeta({
-      isCapture: Boolean(played.captured),
-      isPromotion: Boolean(played.promotion),
+      isCapture: Boolean(applied.captured),
+      isPromotion: Boolean(applied.promotion),
       isCastle,
     });
     setHintMoveUci(undefined);
     setPreviewIdx(null);
-    checkGameEnd(c);
+
+    if (applied.gameOver && applied.result !== '*') {
+      setGameStatus('ended');
+      setGameResult(applied.result);
+      setResultReason(applied.resultReason || 'Game over');
+      setBotThinking(false);
+      void submitOutcome(applied.result, nextMoves, applied.resultReason || 'Game over');
+    }
   };
 
   const handleTakeback = () => {
@@ -449,20 +671,25 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
     setGameResult('*');
     setResultReason('');
     setHintMoveUci(undefined);
+    setExplosionSquares([]);
     setPremoveResetKey((k) => k + 1);
 
     let targetLen = moves.length - 1;
     while (targetLen > 0) {
-      const fenAt = moves[targetLen - 1]?.fen || INITIAL_FEN;
-      if (new Chess(fenAt).turn() === playerColor) break;
+      const fenAt = moves[targetLen - 1]?.fen || matchStartFen;
+      if (parseFenState(fenAt).turn === playerColor) break;
       targetLen -= 1;
     }
-    const checkFen = targetLen > 0 ? moves[targetLen - 1].fen : INITIAL_FEN;
-    if (new Chess(checkFen).turn() !== playerColor) return;
+    const checkFen = targetLen > 0 ? moves[targetLen - 1].fen : matchStartFen;
+    if (parseFenState(checkFen).turn !== playerColor) return;
     const nextMoves = moves.slice(0, targetLen);
     const last = nextMoves[nextMoves.length - 1];
     setMoves(nextMoves);
-    setCurrentFen(last ? last.fen : INITIAL_FEN);
+    setCurrentFen(last ? last.fen : matchStartFen);
+    setChecksCount({
+      w: nextMoves.filter((m, idx) => idx % 2 === 0 && (m.san.includes('+') || m.san.includes('#'))).length,
+      b: nextMoves.filter((m, idx) => idx % 2 === 1 && (m.san.includes('+') || m.san.includes('#'))).length,
+    });
     setLastMove(last ? [last.from, last.to] : null);
     setLastMoveMeta({});
   };
@@ -471,9 +698,19 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
     if (gameStatus !== 'playing' || botThinking || hintLoading) return;
     setHintLoading(true);
     try {
-      const lines = await playEngine.evaluateOnce(currentFen, 11, 1);
-      if (lines[0]?.pvUci[0]) {
-        setHintMoveUci(lines[0].pvUci[0]);
+      if (matchVariant === 'standard') {
+        const lines = await playEngine.evaluateOnce(currentFen, 11, 1);
+        if (lines[0]?.pvUci[0]) {
+          setHintMoveUci(lines[0].pvUci[0]);
+          return;
+        }
+      }
+      const fallback = pickVariantBotMove(currentFen, matchVariant, 2200, {
+        startFen: matchStartFen,
+        checksCount,
+      });
+      if (fallback) {
+        setHintMoveUci(`${fallback.from}${fallback.to}${fallback.promotion ?? ''}`);
       }
     } finally {
       setHintLoading(false);
@@ -485,32 +722,53 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
     epochRef.current += 1;
     setBotThinking(false);
     const res: '1-0' | '0-1' = playerColor === 'w' ? '0-1' : '1-0';
+    const reasonText = playerColor === 'w' ? 'White resigned' : 'Black resigned';
     setGameStatus('ended');
     setGameResult(res);
-    setResultReason(playerColor === 'w' ? 'White resigned' : 'Black resigned');
-    void submitOutcome(res);
+    setResultReason(reasonText);
+    void submitOutcome(res, moves, reasonText);
   };
 
-  const buildTree = (): MoveTree => {
-    const whiteName = playerColor === 'w' ? user?.username || 'Player' : `${selectedBot.name} (${selectedBot.elo})`;
-    const blackName = playerColor === 'b' ? user?.username || 'Player' : `${selectedBot.name} (${selectedBot.elo})`;
-    let tree = createTreeFromFen(INITIAL_FEN, {
-      Event: `Play Bots vs ${selectedBot.name}`,
-      Site: 'Chess Studio',
-      White: whiteName,
-      Black: blackName,
-      Result: gameResult,
-      ECO: opening.eco,
-      Opening: opening.name,
-    });
-    let cursor = tree.rootId;
-    for (const m of moves) {
-      const added = addMoveToTree(tree, cursor, m.san);
-      if (!added) break;
-      tree = added.tree;
-      cursor = added.node.id;
+  const buildTree = (): MoveTree | null => {
+    try {
+      const whiteName = playerColor === 'w' ? user?.username || 'Player' : `${matchBot.name} (${matchBot.elo})`;
+      const blackName = playerColor === 'b' ? user?.username || 'Player' : `${matchBot.name} (${matchBot.elo})`;
+      let tree = createTreeFromFen(matchStartFen, {
+        Event: matchBoss ? `Boss Gauntlet Stage ${matchBoss.stage}` : `Play Bots vs ${matchBot.name}`,
+        Site: 'Chess Studio',
+        White: whiteName,
+        Black: blackName,
+        Result: gameResult,
+        ECO: opening.eco,
+        Opening: opening.name,
+      });
+      let cursor = tree.rootId;
+      for (const m of moves) {
+        const added = addMoveToTree(tree, cursor, m.san);
+        if (!added) break;
+        tree = added.tree;
+        cursor = added.node.id;
+      }
+      return tree;
+    } catch {
+      return null;
     }
-    return tree;
+  };
+
+  const getCurrentPgn = (): string => {
+    const t = buildTree();
+    if (t) return exportTreeToPgn(t);
+    const whiteName = playerColor === 'w' ? user?.username || 'Player' : `${matchBot.name} (${matchBot.elo})`;
+    const blackName = playerColor === 'b' ? user?.username || 'Player' : `${matchBot.name} (${matchBot.elo})`;
+    return buildSafePgnString(
+      matchStartFen,
+      whiteName,
+      blackName,
+      gameResult,
+      matchBoss ? `Boss Gauntlet Stage ${matchBoss.stage}` : `Play Bots vs ${matchBot.name}`,
+      matchVariant,
+      moves
+    );
   };
 
   const topIsBot = (orientation === 'white' && botColor === 'b') || (orientation === 'black' && botColor === 'w');
@@ -532,12 +790,12 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
         <div className="flex min-w-0 items-center gap-2">
           {isBotSeat ? (
             <>
-              <BotAvatarSvg variant={selectedBot.avatarVariant} accent={selectedBot.accentColor} className="h-6 w-6 shrink-0" />
+              <BotAvatarSvg variant={displayedOpponent.avatarVariant} accent={displayedOpponent.accentColor} className="h-6 w-6 shrink-0" />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="truncate font-display text-xs font-bold text-zinc-100">{selectedBot.name}</span>
+                  <span className="truncate font-display text-xs font-bold text-zinc-100">{displayedOpponent.name}</span>
                   <span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-300 tabular-nums">
-                    {selectedBot.elo}
+                    {displayedOpponent.elo}
                   </span>
                   {botThinking && (
                     <span className="font-mono text-[10px] text-emerald-400 animate-pulse">thinking...</span>
@@ -551,9 +809,16 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
               role={user?.role}
               title={user?.title}
               flair={user?.flair}
+              clanTag={user?.clanTag}
               rating={user ? user.rating : undefined}
               compact
             />
+          )}
+
+          {displayedVariant === 'three-check' && (
+            <span className="rounded border border-rose-400/30 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-200 tabular-nums">
+              Checks: {checksCount[seatColor]}/3
+            </span>
           )}
 
           {capturedList.length > 0 && (
@@ -590,11 +855,16 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
         <div className="mx-auto flex w-full max-w-[880px] flex-col lg:min-h-0 lg:flex-1">
           {/* Bot Quote Strip */}
           <div className="mb-2 flex flex-wrap items-center gap-2.5 rounded-lg border border-white/[0.08] bg-[#14171F] px-3 py-2">
-            <BotAvatarSvg variant={selectedBot.avatarVariant} accent={selectedBot.accentColor} className="h-9 w-9 shrink-0" />
+            <BotAvatarSvg variant={displayedOpponent.avatarVariant} accent={displayedOpponent.accentColor} className="h-9 w-9 shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span className="font-display text-xs font-bold text-zinc-100">{selectedBot.name}</span>
-                <span className="text-[11px] text-zinc-400">{selectedBot.title}</span>
+                <span className="font-display text-xs font-bold text-zinc-100">{displayedOpponent.name}</span>
+                <span className="text-[11px] text-zinc-400">{displayedOpponent.title}</span>
+                {displayedVariant !== 'standard' && (
+                  <span className="rounded border border-teal-400/30 bg-teal-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-teal-200">
+                    {getVariantMeta(displayedVariant).shortLabel}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-zinc-300 leading-snug line-clamp-2">&ldquo;{botQuote}&rdquo;</p>
             </div>
@@ -616,7 +886,11 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => startMatchWithBot(selectedBot)}
+                        onClick={() =>
+                          rosterMode === 'boss'
+                            ? startMatchWithBot(selectedBoss, undefined, selectedBoss)
+                            : startMatchWithBot(selectedBot)
+                        }
                         className="flex h-7 items-center gap-1 rounded bg-emerald-500 px-2.5 text-xs font-semibold text-[#09120D] hover:bg-emerald-400"
                       >
                         <Play className="h-3.5 w-3.5" />
@@ -667,6 +941,9 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
                 <ChessBoardStage
                   fen={displayFen}
                   orientation={orientation}
+                  variant={displayedVariant}
+                  startFen={matchStartFen}
+                  explosionSquares={previewIdx === null ? explosionSquares : undefined}
                   lastMove={previewIdx === null ? lastMove : previewIdx >= 0 ? [moves[previewIdx].from, moves[previewIdx].to] : null}
                   lastMoveMeta={previewIdx === null ? lastMoveMeta : undefined}
                   bestMoveUci={hintMoveUci}
@@ -694,16 +971,18 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
         </div>
       </div>
 
-      {/* Right Panel: Chess.com-style Bot Roster & Match Controls */}
+      {/* Right Panel: Classic Bots (with Variants) & 10-Stage Boss Gauntlet */}
       <aside className="flex w-full shrink-0 flex-col border-t lg:h-full lg:w-[400px] xl:w-[430px] lg:border-t-0 lg:border-l border-white/[0.08] bg-[#12151C] lg:overflow-hidden">
         <div className="border-b border-white/[0.08] px-4 py-3 flex items-center justify-between">
           <div>
             <div className="flex items-center gap-2">
               <Bot className="h-4 w-4 text-emerald-400" />
-              <h2 className="font-display text-sm font-bold text-zinc-100">Play Chess Bots</h2>
+              <h2 className="font-display text-sm font-bold text-zinc-100">Bots &amp; Boss Gauntlet</h2>
             </div>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Powered by client-side Stockfish · {defeatedSet.size}/{CHESS_BOTS.length} defeated
+              {rosterMode === 'boss'
+                ? `Boss Gauntlet · ${bossCleared}/${BOSS_GAUNTLET_STAGES.length} stages cleared`
+                : `Stockfish & Variants · ${defeatedSet.size}/${CHESS_BOTS.length} bots defeated`}
             </p>
           </div>
           <button
@@ -712,6 +991,40 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
             className="rounded border border-white/10 bg-[#1B1F2A] px-2.5 py-1 text-[11px] font-semibold text-zinc-200 hover:border-emerald-400/40"
           >
             Locker
+          </button>
+        </div>
+
+        {/* Mode Switcher: Classic Bots vs 10-Stage Boss Gauntlet */}
+        <div className="grid grid-cols-2 gap-1 border-b border-white/[0.08] bg-[#0D0F14] p-2">
+          <button
+            type="button"
+            onClick={() => {
+              setRosterMode('classic');
+              if (gameStatus === 'idle') setBotQuote(selectedBot.description);
+            }}
+            className={`flex h-8 items-center justify-center gap-1.5 rounded text-xs font-semibold transition-colors ${
+              rosterMode === 'classic'
+                ? 'bg-emerald-500/15 text-emerald-200 border border-emerald-400/35'
+                : 'text-zinc-400 hover:bg-white/[0.04]'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5" />
+            <span>Classic Bots</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRosterMode('boss');
+              if (gameStatus === 'idle') setBotQuote(selectedBoss.description);
+            }}
+            className={`flex h-8 items-center justify-center gap-1.5 rounded text-xs font-semibold transition-colors ${
+              rosterMode === 'boss'
+                ? 'bg-amber-500/15 text-amber-200 border border-amber-400/35'
+                : 'text-zinc-400 hover:bg-white/[0.04]'
+            }`}
+          >
+            <Crown className="h-3.5 w-3.5" />
+            <span>Boss Gauntlet (10)</span>
           </button>
         </div>
 
@@ -725,44 +1038,57 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
             <div className="flex flex-wrap gap-1.5">
               <button
                 type="button"
-                onClick={() => startMatchWithBot(selectedBot)}
+                onClick={() =>
+                  matchBoss
+                    ? startMatchWithBot(matchBoss, undefined, matchBoss)
+                    : startMatchWithBot(matchBot)
+                }
                 className="flex items-center gap-1 rounded bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-[#09120D] hover:bg-emerald-400"
               >
                 <RotateCcw className="h-3 w-3" />
                 <span>Play Again</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const t = buildTree();
-                  onOpenInReview(exportTreeToPgn(t));
-                }}
-                className="flex items-center gap-1 rounded border border-white/15 bg-[#191D26] px-2.5 py-1 text-xs text-zinc-200 hover:bg-[#222836]"
-              >
-                <Award className="h-3 w-3 text-emerald-400" />
-                <span>Game Review</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const t = buildTree();
-                  onOpenInAnalysis(exportTreeToPgn(t), `vs ${selectedBot.name}`);
-                }}
-                className="flex items-center gap-1 rounded border border-white/15 bg-[#191D26] px-2.5 py-1 text-xs text-zinc-200 hover:bg-[#222836]"
-              >
-                <Microscope className="h-3 w-3 text-sky-400" />
-                <span>Analyze</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void onSaveToLibrary(buildTree()).then(() => setSaveNotice('Saved to Library!'));
-                }}
-                className="flex items-center gap-1 rounded border border-white/15 bg-[#191D26] px-2.5 py-1 text-xs text-zinc-200 hover:bg-[#222836]"
-              >
-                <Save className="h-3 w-3" />
-                <span>{saveNotice ? 'Saved' : 'Save'}</span>
-              </button>
+              {completedReplay && (
+                <button
+                  type="button"
+                  onClick={() => setReplayOpen(true)}
+                  className="flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                >
+                  <PlaySquare className="h-3 w-3" />
+                  <span>Replay &amp; AI Blunder</span>
+                </button>
+              )}
+              {matchVariant === 'standard' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onOpenInReview(getCurrentPgn())}
+                    className="flex items-center gap-1 rounded border border-white/15 bg-[#191D26] px-2.5 py-1 text-xs text-zinc-200 hover:bg-[#222836]"
+                  >
+                    <Award className="h-3 w-3 text-emerald-400" />
+                    <span>Game Review</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenInAnalysis(getCurrentPgn(), `vs ${matchBot.name}`)}
+                    className="flex items-center gap-1 rounded border border-white/15 bg-[#191D26] px-2.5 py-1 text-xs text-zinc-200 hover:bg-[#222836]"
+                  >
+                    <Microscope className="h-3 w-3 text-sky-400" />
+                    <span>Analyze</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t = buildTree();
+                      if (t) void onSaveToLibrary(t).then(() => setSaveNotice('Saved to Library!'));
+                    }}
+                    className="flex items-center gap-1 rounded border border-white/15 bg-[#191D26] px-2.5 py-1 text-xs text-zinc-200 hover:bg-[#222836]"
+                  >
+                    <Save className="h-3 w-3" />
+                    <span>{saveNotice ? 'Saved' : 'Save'}</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -770,7 +1096,7 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
         {/* Guest prompt for bot badges & sparks */}
         {!user && (
           <div className="mx-3 mt-3 flex items-center justify-between gap-2 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px]">
-            <span className="text-emerald-100">Sign up free to save bot wins &amp; earn Event Sparks</span>
+            <span className="text-emerald-100">Sign up free to unlock Boss rewards &amp; Event Sparks</span>
             <button
               type="button"
               onClick={() => openAuthModal('register')}
@@ -781,7 +1107,7 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
           </div>
         )}
 
-        {/* Side Selector + Selected Bot CTA */}
+        {/* Color + Variant + Start CTA */}
         <div className="border-b border-white/[0.08] p-3 space-y-2.5">
           <div className="flex items-center justify-between text-xs">
             <span className="text-zinc-400">Your Color</span>
@@ -801,82 +1127,207 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => startMatchWithBot(selectedBot)}
-            className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 text-xs font-bold text-[#09120D] shadow-lg shadow-emerald-500/15 hover:bg-emerald-400"
-          >
-            <Swords className="h-4 w-4" />
-            <span>Play {selectedBot.name} ({selectedBot.elo})</span>
-          </button>
+          {rosterMode === 'classic' && (
+            <div className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">Game Rules / Variant</span>
+              <div className="grid grid-cols-5 gap-1">
+                {CHESS_VARIANTS.map((v) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => setSelectedVariant(v.id)}
+                    title={v.description}
+                    className={`rounded border px-1.5 py-1 text-[10px] font-semibold transition-colors ${
+                      selectedVariant === v.id
+                        ? 'border-teal-400/50 bg-teal-500/15 text-teal-200'
+                        : 'border-white/10 bg-[#0A0B0E] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {v.shortLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {rosterMode === 'classic' ? (
+            <button
+              type="button"
+              onClick={() => startMatchWithBot(selectedBot)}
+              className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 text-xs font-bold text-[#09120D] shadow-lg shadow-emerald-500/15 hover:bg-emerald-400"
+            >
+              <Swords className="h-4 w-4" />
+              <span>
+                Play {selectedBot.name} ({selectedBot.elo}) · {getVariantMeta(selectedVariant).shortLabel}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={user?.role !== 'owner' && selectedBoss.stage > bossCleared + 1}
+              onClick={() => startMatchWithBot(selectedBoss, undefined, selectedBoss)}
+              className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-amber-500 text-xs font-bold text-[#140E04] shadow-lg shadow-amber-500/15 hover:bg-amber-400 disabled:opacity-40"
+            >
+              <Flame className="h-4 w-4" />
+              <span>
+                {user?.role !== 'owner' && selectedBoss.stage > bossCleared + 1
+                  ? `Clear Stage ${bossCleared + 1} First`
+                  : `Challenge Boss ${selectedBoss.stage}: ${selectedBoss.name}`}
+              </span>
+            </button>
+          )}
         </div>
 
-        {/* Bot Gauntlet Track Header */}
+        {/* Progression Track Header */}
         <div className="p-3 border-b border-white/[0.08] bg-black/20">
-          <div className="flex items-center justify-between text-xs mb-1.5">
-            <span className="font-display font-bold text-zinc-200 flex items-center gap-1.5">
-              <Award className="h-4 w-4 text-amber-400" />
-              Bot Gauntlet (250 – 2600 ELO)
-            </span>
-            <span className="font-mono text-[11px] font-bold text-amber-300">
-              {defeatedSet.size} / {CHESS_BOTS.length} Defeated
-            </span>
-          </div>
-          <div className="w-full h-2 rounded-full bg-white/[0.08] overflow-hidden">
-            <div
-              className="h-full bg-gradient-to-r from-emerald-500 via-amber-500 to-amber-400 transition-all duration-500"
-              style={{ width: `${Math.round((defeatedSet.size / CHESS_BOTS.length) * 100)}%` }}
-            />
-          </div>
-          <p className="text-[10px] text-zinc-400 mt-1.5">
-            Defeat bots in progression to earn real rating XP & +15 Event Sparks!
-          </p>
+          {rosterMode === 'boss' ? (
+            <>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <span className="font-display font-bold text-amber-200 flex items-center gap-1.5">
+                  <Crown className="h-4 w-4 text-amber-400" />
+                  10-Stage Boss Gauntlet
+                </span>
+                <span className="font-mono text-[11px] font-bold text-amber-300">
+                  {bossCleared} / {BOSS_GAUNTLET_STAGES.length} Cleared
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-amber-500 via-orange-500 to-rose-400 transition-all duration-500"
+                  style={{ width: `${Math.round((bossCleared / BOSS_GAUNTLET_STAGES.length) * 100)}%` }}
+                />
+              </div>
+              <p className="text-[10px] text-zinc-400 mt-1.5">
+                Clear stages in order (400–2400 ELO) across Variants to unlock exclusive Boss Flairs &amp; Boards!
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <span className="font-display font-bold text-zinc-200 flex items-center gap-1.5">
+                  <Award className="h-4 w-4 text-amber-400" />
+                  Bot Roster (250 – 2600 ELO)
+                </span>
+                <span className="font-mono text-[11px] font-bold text-amber-300">
+                  {defeatedSet.size} / {CHESS_BOTS.length} Defeated
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-emerald-500 via-amber-500 to-amber-400 transition-all duration-500"
+                  style={{ width: `${Math.round((defeatedSet.size / CHESS_BOTS.length) * 100)}%` }}
+                />
+              </div>
+              <p className="text-[10px] text-zinc-400 mt-1.5">
+                Defeat bots in Standard or any Variant to earn Event Sparks &amp; save Replays!
+              </p>
+            </>
+          )}
         </div>
 
-        {/* Bot Personality List */}
+        {/* List: Classic Bots or 10 Boss Stages */}
         <div className="p-3 space-y-2 lg:flex-1 lg:overflow-y-auto">
-          {CHESS_BOTS.map((bot) => {
-            const active = selectedBot.id === bot.id;
-            const defeated = defeatedSet.has(bot.id);
-            return (
-              <button
-                key={bot.id}
-                type="button"
-                onClick={() => {
-                  setSelectedBot(bot);
-                  if (gameStatus === 'idle') {
-                    setBotQuote(bot.description);
-                  }
-                }}
-                className={`flex w-full items-start gap-3 rounded-lg border p-2.5 text-left transition-all ${
-                  active
-                    ? 'border-emerald-400/50 bg-emerald-500/10'
-                    : 'border-white/[0.07] bg-[#0E1118] hover:border-white/20'
-                }`}
-              >
-                <BotAvatarSvg variant={bot.avatarVariant} accent={bot.accentColor} className="h-11 w-11 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="truncate font-display text-xs font-bold text-zinc-100">{bot.name}</span>
-                      {defeated && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
-                          <CheckCircle2 className="h-2.5 w-2.5" />
-                          Defeated
+          {rosterMode === 'boss'
+            ? BOSS_GAUNTLET_STAGES.map((stage) => {
+                const active = selectedBoss.id === stage.id;
+                const cleared = stage.stage <= bossCleared;
+                const unlocked = user?.role === 'owner' || stage.stage <= bossCleared + 1;
+                return (
+                  <button
+                    key={stage.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedBoss(stage);
+                      if (gameStatus === 'idle') {
+                        setBotQuote(stage.description);
+                      }
+                    }}
+                    className={`flex w-full items-start gap-3 rounded-lg border p-2.5 text-left transition-all ${
+                      active
+                        ? 'border-amber-400/55 bg-amber-500/10'
+                        : unlocked
+                          ? 'border-white/[0.08] bg-[#0E1118] hover:border-white/20'
+                          : 'border-white/[0.04] bg-[#0A0C10] opacity-60'
+                    }`}
+                  >
+                    <BotAvatarSvg variant={stage.avatarVariant} accent={stage.accentColor} className="h-11 w-11 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                            S{stage.stage}
+                          </span>
+                          <span className="truncate font-display text-xs font-bold text-zinc-100">{stage.name}</span>
+                          {cleared ? (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                              <CheckCircle2 className="h-2.5 w-2.5" />
+                              Cleared
+                            </span>
+                          ) : !unlocked ? (
+                            <Lock className="h-3 w-3 shrink-0 text-zinc-500" />
+                          ) : null}
+                        </div>
+                        <span className="rounded bg-[#1B1F2A] px-1.5 py-0.5 font-mono text-[11px] font-bold text-zinc-200 tabular-nums">
+                          {stage.elo}
                         </span>
-                      )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span className="rounded border border-teal-400/25 bg-teal-500/10 px-1.5 py-0.5 font-semibold text-teal-200">
+                          {getVariantMeta(stage.variant).shortLabel}
+                        </span>
+                        <span className="text-amber-300 font-semibold">+{stage.rewardSparks} Sparks</span>
+                        {stage.rewardLabel && (
+                          <span className="text-purple-300 font-semibold">· {stage.rewardLabel}</span>
+                        )}
+                      </div>
+                      <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-500">{stage.description}</p>
                     </div>
-                    <span className="rounded bg-[#1B1F2A] px-1.5 py-0.5 font-mono text-[11px] font-bold text-zinc-200 tabular-nums">
-                      {bot.elo}
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-medium text-zinc-400">{bot.title} · {bot.playStyle}</div>
-                  <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-500">{bot.description}</p>
-                </div>
-                {active && <Check className="h-4 w-4 shrink-0 text-emerald-400 mt-1" />}
-              </button>
-            );
-          })}
+                    {active && <Check className="h-4 w-4 shrink-0 text-amber-400 mt-1" />}
+                  </button>
+                );
+              })
+            : CHESS_BOTS.map((bot) => {
+                const active = selectedBot.id === bot.id;
+                const defeated = defeatedSet.has(bot.id);
+                return (
+                  <button
+                    key={bot.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedBot(bot);
+                      if (gameStatus === 'idle') {
+                        setBotQuote(bot.description);
+                      }
+                    }}
+                    className={`flex w-full items-start gap-3 rounded-lg border p-2.5 text-left transition-all ${
+                      active
+                        ? 'border-emerald-400/50 bg-emerald-500/10'
+                        : 'border-white/[0.07] bg-[#0E1118] hover:border-white/20'
+                    }`}
+                  >
+                    <BotAvatarSvg variant={bot.avatarVariant} accent={bot.accentColor} className="h-11 w-11 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate font-display text-xs font-bold text-zinc-100">{bot.name}</span>
+                          {defeated && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                              <CheckCircle2 className="h-2.5 w-2.5" />
+                              Defeated
+                            </span>
+                          )}
+                        </div>
+                        <span className="rounded bg-[#1B1F2A] px-1.5 py-0.5 font-mono text-[11px] font-bold text-zinc-200 tabular-nums">
+                          {bot.elo}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-medium text-zinc-400">{bot.title} · {bot.playStyle}</div>
+                      <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-500">{bot.description}</p>
+                    </div>
+                    {active && <Check className="h-4 w-4 shrink-0 text-emerald-400 mt-1" />}
+                  </button>
+                );
+              })}
 
           {moves.length > 0 && (
             <div className="mt-3 rounded-lg border border-white/[0.08] bg-[#0D0F14] p-2.5 space-y-2">
@@ -905,6 +1356,15 @@ export const PlayBotsWorkspace: React.FC<PlayBotsWorkspaceProps> = ({
           )}
         </div>
       </aside>
+
+      {replayOpen && completedReplay && (
+        <MatchReplayModal
+          match={completedReplay}
+          settings={settings}
+          onClose={() => setReplayOpen(false)}
+          onOpenInAnalysis={onOpenInAnalysis}
+        />
+      )}
     </div>
   );
 };

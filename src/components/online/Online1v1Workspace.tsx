@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Chess } from 'chess.js';
 import {
   Check,
   CheckCircle2,
   ClipboardCheck,
   Clock,
   Copy,
+  Crown,
   Download,
   Eye,
   EyeOff,
@@ -20,6 +20,7 @@ import {
   MessageSquare,
   Microscope,
   Minimize2,
+  PlaySquare,
   Plus,
   Radio,
   RefreshCw,
@@ -37,17 +38,33 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { FlairId, MoveTree, StudioSettings, UserRole } from '../../types/chess';
+import type {
+  ChessVariantId,
+  FlairId,
+  MatchHistoryEntry,
+  MoveTree,
+  StudioSettings,
+  UserRole,
+} from '../../types/chess';
 import { identifyOpeningByMoves } from '../../data/openings';
 import { addMoveToTree, createTreeFromFen, exportTreeToPgn, INITIAL_FEN } from '../../utils/chessTree';
 import { getMaterialSummary } from '../../utils/material';
 import { playChessSound } from '../../utils/sound';
+import {
+  CHESS_VARIANTS,
+  applyVariantMove,
+  generateChess960Fen,
+  getVariantMeta,
+  isKingInCheckVariant,
+  parseFenState,
+} from '../../utils/variants';
 import { ChessBoardStage } from '../board/ChessBoardStage';
 import { ChessPieceSvg } from '../board/ChessPieceSvg';
 import { FittedBoardFrame } from '../board/FittedBoardFrame';
 import { BoardThemeQuickButton } from '../board/BoardThemePopover';
 import { useAuth } from '../../context/AuthContext';
 import { PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
+import { MatchReplayModal } from '../replay/MatchReplayModal';
 
 interface Online1v1WorkspaceProps {
   settings: StudioSettings;
@@ -86,6 +103,7 @@ interface OnlineSeatMeta {
   role?: UserRole | null;
   title?: string;
   flair?: FlairId;
+  clanTag?: string | null;
   joined: boolean;
   connected: boolean;
   score?: number;
@@ -94,7 +112,10 @@ interface OnlineSeatMeta {
 interface OnlineRoomSnapshot {
   code: string;
   isPublic?: boolean;
+  variant?: ChessVariantId;
   variantLabel?: string;
+  checksCount?: { w: number; b: number };
+  lastExplodedSquares?: string[];
   allowTakebacks?: boolean;
   startFen: string;
   fen: string;
@@ -122,6 +143,7 @@ interface OnlineRoomSnapshot {
 
 interface LobbyRoomSummary {
   code: string;
+  variant?: ChessVariantId;
   variantLabel: string;
   allowTakebacks: boolean;
   status: 'waiting' | 'playing' | 'ended';
@@ -132,8 +154,13 @@ interface LobbyRoomSummary {
   };
   whiteName: string;
   blackName: string;
+  whiteRating?: number | null;
+  blackRating?: number | null;
   whiteRole?: UserRole | null;
   blackRole?: UserRole | null;
+  whiteClanTag?: string | null;
+  blackClanTag?: string | null;
+  isOwnerMatch?: boolean;
   whiteJoined: boolean;
   blackJoined: boolean;
   movesCount: number;
@@ -274,7 +301,14 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   onOpenInReview,
   onSaveToLibrary,
 }) => {
-  const { user, authToken, openAuthModal, refreshAccount } = useAuth();
+  const {
+    user,
+    authToken,
+    openAuthModal,
+    refreshAccount,
+    pendingAcceptedMatch,
+    clearPendingAcceptedMatch,
+  } = useAuth();
   const [arenaMode, setArenaMode] = useState<'online' | 'local'>('online');
   const [lobbyTab, setLobbyTab] = useState<'quick' | 'browse' | 'custom'>('quick');
   const [focusExpanded, setFocusExpanded] = useState(false);
@@ -287,6 +321,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   const [quickTcId, setQuickTcId] = useState<string>('5_0');
   const [isPublicRoom, setIsPublicRoom] = useState<boolean>(true);
   const [allowTakebacks, setAllowTakebacks] = useState<boolean>(true);
+  const [ruleVariant, setRuleVariant] = useState<ChessVariantId>('standard');
   const [variantId, setVariantId] = useState<string>('standard');
   const [customStartFen, setCustomStartFen] = useState<string>(INITIAL_FEN);
   const [joinCodeInput, setJoinCodeInput] = useState<string>('');
@@ -324,6 +359,8 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   const [confirmingResign, setConfirmingResign] = useState<boolean>(false);
   const [queuedPremove, setQueuedPremove] = useState<[string, string] | null>(null);
   const [premoveResetKey, setPremoveResetKey] = useState<number>(0);
+  const [floatingEmote, setFloatingEmote] = useState<{ id: string; senderName: string; emote: string } | null>(null);
+  const [replayOpen, setReplayOpen] = useState<boolean>(false);
 
   // Smooth client clock display synced to server snapshot
   const [displayWhiteMs, setDisplayWhiteMs] = useState<number | null>(null);
@@ -339,6 +376,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   const prevMovesCountRef = useRef<number>(0);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const recordedMatchKeyRef = useRef<string | null>(null);
+  const emoteTimerRef = useRef<number | null>(null);
 
   // Sync lobby player name from authenticated account
   useEffect(() => {
@@ -347,9 +385,13 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     }
   }, [user?.username]);
 
-  // Local Pass & Play state
+  // Local Pass & Play state (with variant support)
+  const [localVariant, setLocalVariant] = useState<ChessVariantId>('standard');
+  const [localStartFen, setLocalStartFen] = useState<string>(INITIAL_FEN);
   const [localFen, setLocalFen] = useState<string>(INITIAL_FEN);
   const [localMoves, setLocalMoves] = useState<OnlineMoveRecord[]>([]);
+  const [localChecksCount, setLocalChecksCount] = useState<{ w: number; b: number }>({ w: 0, b: 0 });
+  const [localExplodedSquares, setLocalExplodedSquares] = useState<string[]>([]);
   const [localOrientation, setLocalOrientation] = useState<'white' | 'black'>('white');
   const [localAutoFlip, setLocalAutoFlip] = useState<boolean>(true);
   const [localStatus, setLocalStatus] = useState<'playing' | 'ended'>('playing');
@@ -372,7 +414,27 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
 
   const [autoJoinTarget, setAutoJoinTarget] = useState<string | null>(null);
 
-  // Handle incoming ?room=CODE invite URL, Tournament match navigation, or Admin Spectate
+  // Auto-enter accepted Direct Challenge rooms triggered from Friends Drawer / Toast anywhere in the app
+  useEffect(() => {
+    if (!pendingAcceptedMatch) return;
+    setArenaMode('online');
+    setLobbyError(null);
+    setInQueueTc(null);
+    setOnlinePreviewIdx(null);
+    setQueuedPremove(null);
+    setPremoveResetKey((k) => k + 1);
+    setOnlineOrientation(pendingAcceptedMatch.seat === 'b' ? 'black' : 'white');
+    prevMovesCountRef.current = 0;
+    setSession({
+      code: pendingAcceptedMatch.code,
+      playerToken: pendingAcceptedMatch.playerToken,
+      seat: pendingAcceptedMatch.seat,
+      playerName: pendingAcceptedMatch.playerName,
+    });
+    clearPendingAcceptedMatch();
+  }, [pendingAcceptedMatch, clearPendingAcceptedMatch]);
+
+  // Handle incoming ?room=CODE invite URL, Tournament match navigation, Friend Watch, or Admin Spectate
   useEffect(() => {
     if (!initialRoomCode) return;
     const clean = initialRoomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
@@ -395,10 +457,12 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
       if (nextRoom.moves.length > prevCount && prevCount >= 0) {
         const latest = nextRoom.moves[nextRoom.moves.length - 1];
         if (latest) {
-          const c = new Chess(latest.fen);
+          const parsed = parseFenState(latest.fen);
+          const roomVariant: ChessVariantId = nextRoom.variant || 'standard';
+          const inCheck = isKingInCheckVariant(parsed.board, parsed.turn, roomVariant);
           const isCastle = Boolean(latest.flags?.includes('k') || latest.flags?.includes('q'));
           playChessSound(
-            c.inCheck()
+            inCheck
               ? 'check'
               : isCastle
                 ? 'castle'
@@ -620,6 +684,8 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
             yourSeat?: SeatColor | 'spectator';
             error?: string;
             clientTs?: number | null;
+            senderName?: string;
+            emote?: string;
           };
           if (payload.type === 'pong' && typeof payload.clientTs === 'number') {
             setPingMs(Math.max(1, Math.round(performance.now() - payload.clientTs)));
@@ -631,6 +697,14 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
             }
           } else if (payload.type === 'room:state' && payload.room) {
             applyIncomingRoomSnapshot(payload.room, payload.yourSeat);
+          } else if (payload.type === 'room:emote' && payload.emote) {
+            setFloatingEmote({
+              id: String(Date.now()),
+              senderName: payload.senderName || 'Player',
+              emote: payload.emote,
+            });
+            if (emoteTimerRef.current !== null) window.clearTimeout(emoteTimerRef.current);
+            emoteTimerRef.current = window.setTimeout(() => setFloatingEmote(null), 1900);
           }
         } catch {
           // ignore malformed payload
@@ -689,7 +763,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     if (!room || room.timeControl.mode !== 'clock' || !room.clockActive || room.status !== 'playing') {
       return;
     }
-    const turn = new Chess(room.fen).turn();
+    const turn = parseFenState(room.fen).turn;
     const id = window.setInterval(() => {
       const elapsed = Math.max(0, performance.now() - snapshotAnchorRef.current.receivedAt);
       if (turn === 'w' && snapshotAnchorRef.current.whiteMs !== null) {
@@ -745,10 +819,15 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     try {
       const tc = ONLINE_TIME_CONTROLS.find((t) => t.id === selectedTcId) || ONLINE_TIME_CONTROLS[3];
       const preset = VARIANT_PRESETS.find((v) => v.id === variantId) || VARIANT_PRESETS[0];
-      const startFen = variantId === 'custom' ? customStartFen.trim() : preset.fen;
-      if (variantId === 'custom') {
+      const startFen =
+        ruleVariant === 'standard'
+          ? variantId === 'custom'
+            ? customStartFen.trim()
+            : preset.fen
+          : undefined;
+      if (ruleVariant === 'standard' && variantId === 'custom' && startFen) {
         try {
-          new Chess(startFen);
+          parseFenState(startFen);
         } catch {
           throw new Error('Custom starting FEN is invalid.');
         }
@@ -768,8 +847,10 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
           incrementSec: tc.incSec,
           isPublic: isPublicRoom,
           allowTakebacks,
-          startFen,
-          variantLabel: preset.label,
+          variant: ruleVariant,
+          ...(startFen ? { startFen } : {}),
+          variantLabel:
+            ruleVariant === 'standard' ? preset.label : getVariantMeta(ruleVariant).label,
         }),
       });
       const data = (await res.json()) as {
@@ -878,14 +959,13 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   const handleOnlineMove = (move: { from: string; to: string; promotion?: string }) => {
     if (!room || !session || session.seat === 'spectator') return;
     if (room.status !== 'playing' || !room.white.joined || !room.black.joined) return;
-    const c = new Chess(room.fen);
-    if (c.turn() !== session.seat) return;
-    try {
-      const test = c.move(move);
-      if (!test) return;
-    } catch {
-      return;
-    }
+    const activeRoomVariant: ChessVariantId = room.variant || 'standard';
+    if (parseFenState(room.fen).turn !== session.seat) return;
+    const valid = applyVariantMove(room.fen, move, activeRoomVariant, {
+      startFen: room.startFen,
+      checksCount: room.checksCount,
+    });
+    if (!valid) return;
     sendWsMessage({ type: 'move', from: move.from, to: move.to, promotion: move.promotion });
   };
 
@@ -908,26 +988,58 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
       blackLabel: string,
       result: '1-0' | '0-1' | '1/2-1/2' | '*',
       eventName: string,
-      startFen: string = INITIAL_FEN
+      startFen: string = INITIAL_FEN,
+      variant: ChessVariantId = 'standard'
     ) => {
       const op = identifyOpeningByMoves(list.map((m) => m.san));
-      let tree = createTreeFromFen(startFen || INITIAL_FEN, {
-        Event: eventName,
-        Site: 'Chess Studio',
-        White: whiteLabel,
-        Black: blackLabel,
-        Result: result,
-        ECO: op.eco,
-        Opening: op.name,
-      });
-      let cursor = tree.rootId;
-      for (const m of list) {
-        const added = addMoveToTree(tree, cursor, m.san);
-        if (!added) break;
-        tree = added.tree;
-        cursor = added.node.id;
+      if (variant === 'standard') {
+        try {
+          let tree = createTreeFromFen(startFen || INITIAL_FEN, {
+            Event: eventName,
+            Site: 'Chess Studio',
+            White: whiteLabel,
+            Black: blackLabel,
+            Result: result,
+            ECO: op.eco,
+            Opening: op.name,
+          });
+          let cursor = tree.rootId;
+          for (const m of list) {
+            const added = addMoveToTree(tree, cursor, m.san);
+            if (!added) break;
+            tree = added.tree;
+            cursor = added.node.id;
+          }
+          return { tree: tree as MoveTree | null, pgn: exportTreeToPgn(tree), opening: op };
+        } catch {
+          // fall through to safe text PGN
+        }
       }
-      return { tree, pgn: exportTreeToPgn(tree), opening: op };
+      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+      const headers = [
+        `[Event "${eventName.replace(/"/g, '')}"]`,
+        `[Site "Chess Studio"]`,
+        `[Date "${dateStr}"]`,
+        `[White "${whiteLabel.replace(/"/g, '')}"]`,
+        `[Black "${blackLabel.replace(/"/g, '')}"]`,
+        `[Result "${result}"]`,
+      ];
+      if (variant !== 'standard') headers.push(`[Variant "${getVariantMeta(variant).label}"]`);
+      if (startFen && startFen !== INITIAL_FEN) {
+        headers.push(`[SetUp "1"]`);
+        headers.push(`[FEN "${startFen}"]`);
+      }
+      const tokens: string[] = [];
+      let num = 1;
+      for (let i = 0; i < list.length; i++) {
+        if (i % 2 === 0) tokens.push(`${num}. ${list[i].san}`);
+        else {
+          tokens.push(list[i].san);
+          num += 1;
+        }
+      }
+      tokens.push(result);
+      return { tree: null as MoveTree | null, pgn: `${headers.join('\n')}\n\n${tokens.join(' ')}`, opening: op };
     },
     []
   );
@@ -935,23 +1047,21 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   // Local Pass & Play handlers
   const handleLocalMove = (move: { from: string; to: string; promotion?: string }) => {
     if (localStatus !== 'playing' || localPreviewIdx !== null) return;
-    const c = new Chess(localFen);
-    let played;
-    try {
-      played = c.move(move);
-    } catch {
-      return;
-    }
-    if (!played) return;
-    const isCastle = Boolean(played.flags?.includes('k') || played.flags?.includes('q'));
+    const applied = applyVariantMove(localFen, move, localVariant, {
+      startFen: localStartFen,
+      checksCount: localChecksCount,
+    });
+    if (!applied) return;
+
+    const isCastle = Boolean(applied.flags?.includes('k') || applied.flags?.includes('q'));
     playChessSound(
-      c.inCheck()
+      applied.inCheck
         ? 'check'
         : isCastle
           ? 'castle'
-          : played.promotion
+          : applied.promotion
             ? 'promote'
-            : played.captured
+            : applied.captured
               ? 'capture'
               : 'move',
       settings.soundEnabled,
@@ -959,37 +1069,28 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     );
 
     const rec: OnlineMoveRecord = {
-      san: played.san,
-      uci: `${played.from}${played.to}${played.promotion ?? ''}`,
-      from: played.from,
-      to: played.to,
-      promotion: played.promotion,
-      captured: played.captured,
-      flags: played.flags,
-      fen: c.fen(),
+      san: applied.san,
+      uci: applied.uci,
+      from: applied.from,
+      to: applied.to,
+      promotion: applied.promotion,
+      captured: applied.captured,
+      flags: applied.flags,
+      fen: applied.fen,
     };
     setLocalMoves((prev) => [...prev, rec]);
-    setLocalFen(c.fen());
-    if (localAutoFlip && !c.isGameOver()) {
-      setLocalOrientation(c.turn() === 'w' ? 'white' : 'black');
+    setLocalFen(applied.fen);
+    setLocalChecksCount(applied.checksCount);
+    setLocalExplodedSquares(applied.explodedSquares);
+    if (localAutoFlip && !applied.gameOver) {
+      setLocalOrientation(parseFenState(applied.fen).turn === 'w' ? 'white' : 'black');
     }
-    if (c.isGameOver()) {
+    if (applied.gameOver && applied.result !== '*') {
       setLocalStatus('ended');
-      if (c.isCheckmate()) {
-        setLocalResult(c.turn() === 'b' ? '1-0' : '0-1');
-        setLocalReason(c.turn() === 'b' ? 'White wins by checkmate' : 'Black wins by checkmate');
+      setLocalResult(applied.result);
+      setLocalReason(applied.resultReason || 'Game over');
+      if (applied.result !== '1/2-1/2') {
         playChessSound('success', settings.soundEnabled, settings.soundVolume);
-      } else {
-        setLocalResult('1/2-1/2');
-        setLocalReason(
-          c.isStalemate()
-            ? 'Draw by stalemate'
-            : c.isThreefoldRepetition()
-              ? 'Draw by threefold repetition'
-              : c.isInsufficientMaterial()
-                ? 'Draw by insufficient material'
-                : 'Draw by 50-move rule'
-        );
       }
     }
   };
@@ -998,21 +1099,32 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
     if (localMoves.length === 0) return;
     const next = localMoves.slice(0, -1);
     const last = next[next.length - 1];
-    const nextFen = last ? last.fen : INITIAL_FEN;
+    const nextFen = last ? last.fen : localStartFen;
     setLocalMoves(next);
     setLocalFen(nextFen);
+    setLocalChecksCount({
+      w: next.filter((m, idx) => idx % 2 === 0 && (m.san.includes('+') || m.san.includes('#'))).length,
+      b: next.filter((m, idx) => idx % 2 === 1 && (m.san.includes('+') || m.san.includes('#'))).length,
+    });
+    setLocalExplodedSquares([]);
     setLocalStatus('playing');
     setLocalResult('*');
     setLocalReason('');
     setLocalPreviewIdx(null);
     if (localAutoFlip) {
-      setLocalOrientation(new Chess(nextFen).turn() === 'w' ? 'white' : 'black');
+      setLocalOrientation(parseFenState(nextFen).turn === 'w' ? 'white' : 'black');
     }
   };
 
-  const handleLocalReset = () => {
+  const handleLocalReset = (variantOverride?: ChessVariantId) => {
+    const nextVar = variantOverride ?? localVariant;
+    const initFen = nextVar === 'chess960' ? generateChess960Fen() : INITIAL_FEN;
+    setLocalVariant(nextVar);
+    setLocalStartFen(initFen);
     setLocalMoves([]);
-    setLocalFen(INITIAL_FEN);
+    setLocalFen(initFen);
+    setLocalChecksCount({ w: 0, b: 0 });
+    setLocalExplodedSquares([]);
     setLocalStatus('playing');
     setLocalResult('*');
     setLocalReason('');
@@ -1021,9 +1133,15 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
   };
 
   // Determine active board view based on arenaMode
+  const activeVariant: ChessVariantId =
+    arenaMode === 'online' ? room?.variant ?? 'standard' : localVariant;
   const activeMoves = arenaMode === 'online' ? room?.moves ?? [] : localMoves;
-  const activeStartFen = arenaMode === 'online' ? room?.startFen ?? INITIAL_FEN : INITIAL_FEN;
+  const activeStartFen = arenaMode === 'online' ? room?.startFen ?? INITIAL_FEN : localStartFen;
   const activeFen = arenaMode === 'online' ? room?.fen ?? INITIAL_FEN : localFen;
+  const activeChecksCount =
+    arenaMode === 'online' ? room?.checksCount ?? { w: 0, b: 0 } : localChecksCount;
+  const activeExplosionSquares =
+    arenaMode === 'online' ? room?.lastExplodedSquares ?? [] : localExplodedSquares;
   const activePreviewIdx = arenaMode === 'online' ? onlinePreviewIdx : localPreviewIdx;
   const activeOrientation = arenaMode === 'online' ? onlineOrientation : localOrientation;
 
@@ -1047,7 +1165,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
 
   const activeTurn = useMemo<'w' | 'b'>(() => {
     try {
-      return new Chess(activeFen).turn();
+      return parseFenState(activeFen).turn;
     } catch {
       return 'w';
     }
@@ -1114,13 +1232,67 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
         room.black.name,
         room.result,
         `1v1 Online Room ${room.code}`,
-        room.startFen
+        room.startFen,
+        room.variant || 'standard'
       );
     }
-    return buildPgnFromMoves(localMoves, 'White (Local)', 'Black (Local)', localResult, 'Over-the-Board 1v1');
-  }, [arenaMode, room, localMoves, localResult, buildPgnFromMoves]);
+    return buildPgnFromMoves(
+      localMoves,
+      'White (Local)',
+      'Black (Local)',
+      localResult,
+      'Over-the-Board 1v1',
+      localStartFen,
+      localVariant
+    );
+  }, [arenaMode, room, localMoves, localResult, localStartFen, localVariant, buildPgnFromMoves]);
+
+  const replayMatchEntry = useMemo<MatchHistoryEntry | null>(() => {
+    if (arenaMode === 'online' && room) {
+      return {
+        id: `online_replay_${room.code}`,
+        playedAt: Date.now(),
+        mode: 'online',
+        variant: room.variant || 'standard',
+        variantLabel: room.variantLabel || getVariantMeta(room.variant || 'standard').label,
+        whiteName: room.white.name,
+        blackName: room.black.name,
+        whiteRating: room.white.rating ?? null,
+        blackRating: room.black.rating ?? null,
+        playerColor: session?.seat === 'b' ? 'b' : 'w',
+        result: room.result === '1-0' || room.result === '0-1' || room.result === '1/2-1/2' ? room.result : '1/2-1/2',
+        resultReason: room.resultReason || 'Completed match',
+        startFen: room.startFen,
+        pgn: exportBundle.pgn,
+        moves: room.moves,
+      };
+    }
+    if (arenaMode === 'local' && localMoves.length > 0) {
+      return {
+        id: 'local_replay',
+        playedAt: Date.now(),
+        mode: 'online',
+        variant: localVariant,
+        variantLabel: getVariantMeta(localVariant).label,
+        whiteName: 'White (Local)',
+        blackName: 'Black (Local)',
+        playerColor: 'w',
+        result: localResult === '1-0' || localResult === '0-1' || localResult === '1/2-1/2' ? localResult : '1/2-1/2',
+        resultReason: localReason || 'Over-the-board match',
+        startFen: localStartFen,
+        pgn: exportBundle.pgn,
+        moves: localMoves,
+      };
+    }
+    return null;
+  }, [arenaMode, room, session?.seat, exportBundle.pgn, localVariant, localMoves, localResult, localReason, localStartFen]);
 
   const handleSaveGame = async () => {
+    if (!exportBundle.tree) {
+      setSaveNotice('PGN ready via Export / Replay');
+      window.setTimeout(() => setSaveNotice(null), 2000);
+      return;
+    }
     await onSaveToLibrary(exportBundle.tree);
     setSaveNotice('Saved to Game Library');
     window.setTimeout(() => setSaveNotice(null), 2000);
@@ -1195,6 +1367,13 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
       : isYou && user
         ? user.flair
         : undefined;
+    const seatClanTag = isOnline
+      ? seatColor === 'w'
+        ? room.white.clanTag
+        : room.black.clanTag
+      : isYou && user
+        ? user.clanTag
+        : undefined;
 
     return (
       <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#111319] px-2.5 py-1.5">
@@ -1209,8 +1388,14 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
             role={seatRole ?? (isYou && user ? user.role : null)}
             title={seatTitle ?? (isYou && user ? user.title : undefined)}
             flair={seatFlair ?? (isYou && user ? user.flair : undefined)}
+            clanTag={seatClanTag}
             compact
           />
+          {activeVariant === 'three-check' && (
+            <span className="shrink-0 rounded border border-rose-400/30 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-200 tabular-nums">
+              Checks: {activeChecksCount[seatColor]}/3
+            </span>
+          )}
           {hasSeries && (
             <span className="shrink-0 font-mono text-[11px] font-semibold text-zinc-300 tabular-nums">
               [{formatSeriesScore(seriesScore)}]
@@ -1276,63 +1461,77 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
           expanded={focusExpanded}
           topSlot={renderSeatBar(topColor)}
           boardSlot={
-            <ChessBoardStage
-              fen={displayedFen}
-              orientation={activeOrientation}
-              lastMove={displayedLastMove}
-              lastMoveMeta={
-                activePreviewIdx === null && latestMove
-                  ? {
-                      isCapture: Boolean(latestMove.captured),
-                      isPromotion: Boolean(latestMove.promotion),
-                      isCastle: Boolean(latestMove.flags?.includes('k') || latestMove.flags?.includes('q')),
-                    }
-                  : {}
-              }
-              boardTheme={settings.boardTheme}
-              pieceTheme={settings.pieceTheme}
-              waterRippleEnabled={settings.waterRippleEnabled}
-              rippleAccent={settings.rippleAccent}
-              showCoordinates={settings.showCoordinates}
-              premovesEnabled={arenaMode === 'online' && settings.premovesEnabled}
-              allowPremove={Boolean(
-                arenaMode === 'online' &&
-                  room &&
-                  session &&
-                  (session.seat === 'w' || session.seat === 'b') &&
-                  room.status === 'playing' &&
-                  room.white.joined &&
-                  room.black.joined &&
-                  onlinePreviewIdx === null &&
-                  activeTurn !== session.seat
-              )}
-              autoQueen={settings.autoQueen}
-              animationSpeed={settings.animationSpeed}
-              moveInputMode={settings.moveInputMode}
-              showLegalMoves={settings.showLegalMoves}
-              highlightLastMove={settings.highlightLastMove}
-              premoveResetKey={premoveResetKey}
-              onPremoveChange={setQueuedPremove}
-              blindfoldMode={blindfoldMode}
-              interactive={arenaMode === 'online' ? canMoveOnline : localStatus === 'playing' && localPreviewIdx === null}
-              allowedTurnColor={
-                arenaMode === 'online'
-                  ? session?.seat === 'w'
-                    ? 'white'
-                    : session?.seat === 'b'
-                      ? 'black'
-                      : undefined
-                  : 'both'
-              }
-              onMove={(move) => {
-                if (arenaMode === 'online') {
-                  handleOnlineMove(move);
-                } else {
-                  handleLocalMove(move);
+            <div className="relative h-full w-full">
+              <ChessBoardStage
+                fen={displayedFen}
+                orientation={activeOrientation}
+                variant={activeVariant}
+                startFen={activeStartFen}
+                explosionSquares={activePreviewIdx === null ? activeExplosionSquares : undefined}
+                lastMove={displayedLastMove}
+                lastMoveMeta={
+                  activePreviewIdx === null && latestMove
+                    ? {
+                        isCapture: Boolean(latestMove.captured),
+                        isPromotion: Boolean(latestMove.promotion),
+                        isCastle: Boolean(latestMove.flags?.includes('k') || latestMove.flags?.includes('q')),
+                      }
+                    : {}
                 }
-              }}
-              rippleTriggerKey={`1v1_${arenaMode}_${room?.code || 'local'}_${activeMoves.length}`}
-            />
+                boardTheme={settings.boardTheme}
+                pieceTheme={settings.pieceTheme}
+                waterRippleEnabled={settings.waterRippleEnabled}
+                rippleAccent={settings.rippleAccent}
+                showCoordinates={settings.showCoordinates}
+                premovesEnabled={arenaMode === 'online' && settings.premovesEnabled}
+                allowPremove={Boolean(
+                  arenaMode === 'online' &&
+                    room &&
+                    session &&
+                    (session.seat === 'w' || session.seat === 'b') &&
+                    room.status === 'playing' &&
+                    room.white.joined &&
+                    room.black.joined &&
+                    onlinePreviewIdx === null &&
+                    activeTurn !== session.seat
+                )}
+                autoQueen={settings.autoQueen}
+                animationSpeed={settings.animationSpeed}
+                moveInputMode={settings.moveInputMode}
+                showLegalMoves={settings.showLegalMoves}
+                highlightLastMove={settings.highlightLastMove}
+                premoveResetKey={premoveResetKey}
+                onPremoveChange={setQueuedPremove}
+                blindfoldMode={blindfoldMode}
+                interactive={arenaMode === 'online' ? canMoveOnline : localStatus === 'playing' && localPreviewIdx === null}
+                allowedTurnColor={
+                  arenaMode === 'online'
+                    ? session?.seat === 'w'
+                      ? 'white'
+                      : session?.seat === 'b'
+                        ? 'black'
+                        : undefined
+                    : 'both'
+                }
+                onMove={(move) => {
+                  if (arenaMode === 'online') {
+                    handleOnlineMove(move);
+                  } else {
+                    handleLocalMove(move);
+                  }
+                }}
+                rippleTriggerKey={`1v1_${arenaMode}_${room?.code || 'local'}_${activeMoves.length}`}
+              />
+              {floatingEmote && (
+                <div
+                  key={floatingEmote.id}
+                  className="pointer-events-none absolute top-3 right-3 z-30 flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-[#12151C]/95 px-3 py-1.5 text-xs font-bold text-amber-200 shadow-lg backdrop-blur animate-bounce"
+                >
+                  <span className="text-[10px] text-zinc-400">{floatingEmote.senderName}:</span>
+                  <span>{floatingEmote.emote}</span>
+                </div>
+              )}
+            </div>
           }
           bottomSlot={
             <div className="space-y-1">
@@ -1473,6 +1672,24 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                           )}
                         </>
                       )}
+                      {room && session && session.seat === 'spectator' && (
+                        <div className="flex items-center gap-1">
+                          <span className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-200">
+                            <Eye className="h-3 w-3" />
+                            <span>Spectating{room.spectators > 0 ? ` (${room.spectators})` : ''}</span>
+                          </span>
+                          {['🔥', '🎯', '🏆'].map((em) => (
+                            <button
+                              key={em}
+                              type="button"
+                              onClick={() => sendWsMessage({ type: 'chat:emote', emote: em })}
+                              className="h-7 rounded border border-amber-400/30 bg-amber-500/10 px-1.5 text-xs hover:bg-amber-500/25"
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       {room && (
                         <button
                           type="button"
@@ -1488,7 +1705,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                     <>
                       <button
                         type="button"
-                        onClick={handleLocalReset}
+                        onClick={() => handleLocalReset()}
                         className="flex h-7 items-center gap-1 rounded bg-teal-500 px-2.5 text-xs font-semibold text-[#0A0B0E] hover:bg-teal-400 whitespace-nowrap"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
@@ -1589,6 +1806,16 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                           : 'Rematch (Swap Colors)'}
                     </button>
                   )}
+                  {replayMatchEntry && (
+                    <button
+                      type="button"
+                      onClick={() => setReplayOpen(true)}
+                      className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
+                    >
+                      <PlaySquare className="h-3 w-3" />
+                      <span>Replay &amp; AI</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onOpenInReview(exportBundle.pgn)}
@@ -1616,11 +1843,21 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={handleLocalReset}
+                    onClick={() => handleLocalReset()}
                     className="rounded bg-teal-500 px-2.5 py-1 text-[11px] font-semibold text-[#0A0B0E] hover:bg-teal-400 whitespace-nowrap"
                   >
                     Play Again
                   </button>
+                  {replayMatchEntry && (
+                    <button
+                      type="button"
+                      onClick={() => setReplayOpen(true)}
+                      className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
+                    >
+                      <PlaySquare className="h-3 w-3" />
+                      <span>Replay &amp; AI</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onOpenInReview(exportBundle.pgn)}
@@ -1690,6 +1927,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                           role={user.role}
                           title={user.title}
                           flair={user.flair}
+                          clanTag={user.clanTag}
                           rating={user.rating}
                           compact
                         />
@@ -1922,7 +2160,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <h2 className="font-display text-sm font-semibold text-zinc-100">
-                          Public Challenges &amp; Live Games
+                          Live Watch &amp; Open Tables
                         </h2>
                         <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
                           {lobbyFeed.rooms.length} active
@@ -1954,17 +2192,32 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                             return (
                               <div
                                 key={r.code}
-                                className="flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0D0F14] p-2.5"
+                                className={`flex items-center justify-between gap-2 rounded-md border p-2.5 ${
+                                  r.isOwnerMatch
+                                    ? 'border-amber-400/45 bg-amber-500/10'
+                                    : 'border-white/[0.08] bg-[#0D0F14]'
+                                }`}
                               >
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-100 truncate">
+                                    {r.isOwnerMatch && (
+                                      <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 border border-amber-400/40 px-1 py-0.5 text-[9px] font-bold text-amber-200 shrink-0">
+                                        <Crown className="h-2.5 w-2.5" />
+                                        OWNER
+                                      </span>
+                                    )}
+                                    {r.variant && r.variant !== 'standard' && (
+                                      <span className="rounded bg-teal-500/15 border border-teal-400/30 px-1 py-0.5 font-mono text-[9px] font-bold text-teal-200 shrink-0">
+                                        {getVariantMeta(r.variant).badge}
+                                      </span>
+                                    )}
                                     {isWaiting ? (
                                       <span className="truncate">
                                         {hostLabel} · Open {openColor} seat
                                       </span>
                                     ) : (
                                       <span className="truncate">
-                                        {r.whiteName} vs {r.blackName}
+                                        {r.whiteClanTag ? `[${r.whiteClanTag}] ` : ''}{r.whiteName} vs {r.blackClanTag ? `[${r.blackClanTag}] ` : ''}{r.blackName}
                                       </span>
                                     )}
                                   </div>
@@ -1974,20 +2227,21 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                                       ? r.allowTakebacks
                                         ? 'Takebacks on'
                                         : 'No takebacks'
-                                      : `${Math.ceil(r.movesCount / 2)} moves${r.spectators > 0 ? ` · ${r.spectators} watching` : ''}`}
+                                      : `${Math.ceil(r.movesCount / 2)} moves · ${r.spectators} watching`}
                                   </div>
                                 </div>
                                 <button
                                   type="button"
                                   disabled={lobbyBusy}
                                   onClick={() => void handleJoinRoom(r.code)}
-                                  className={`shrink-0 rounded px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                                  className={`inline-flex items-center gap-1 shrink-0 rounded px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
                                     isWaiting
                                       ? 'bg-teal-500 text-[#0A0B0E] hover:bg-teal-400'
-                                      : 'border border-white/15 bg-[#171A23] text-zinc-200 hover:bg-[#1E222E]'
+                                      : 'border border-sky-400/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
                                   }`}
                                 >
-                                  {isWaiting ? 'Join' : 'Watch'}
+                                  {!isWaiting && <Eye className="h-3 w-3" />}
+                                  <span>{isWaiting ? 'Join' : 'Spectate'}</span>
                                 </button>
                               </div>
                             );
@@ -2073,32 +2327,59 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                           </div>
                         </div>
 
-                        {/* Starting Position / Odds */}
+                        {/* Chess Rules Variant Selector */}
                         <div className="space-y-1.5">
-                          <label className="block text-[11px] text-zinc-400">
-                            Starting Setup / Odds
-                          </label>
-                          <select
-                            value={variantId}
-                            onChange={(e) => setVariantId(e.target.value)}
-                            className="w-full rounded border border-white/10 bg-[#0A0B0E] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-teal-400/50"
-                          >
-                            {VARIANT_PRESETS.map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {v.label}
-                              </option>
+                          <span className="block text-[11px] text-zinc-400">Game Variant</span>
+                          <div className="grid grid-cols-5 gap-1">
+                            {CHESS_VARIANTS.map((v) => (
+                              <button
+                                key={v.id}
+                                type="button"
+                                onClick={() => setRuleVariant(v.id)}
+                                title={v.description}
+                                className={`rounded border px-1.5 py-1.5 text-[10px] font-semibold transition-colors ${
+                                  ruleVariant === v.id
+                                    ? 'border-teal-400/50 bg-teal-500/15 text-teal-200'
+                                    : 'border-white/10 bg-[#0A0B0E] text-zinc-400 hover:text-zinc-200'
+                                }`}
+                              >
+                                {v.shortLabel}
+                              </button>
                             ))}
-                          </select>
-                          {variantId === 'custom' && (
-                            <input
-                              type="text"
-                              value={customStartFen}
-                              onChange={(e) => setCustomStartFen(e.target.value)}
-                              placeholder="Paste starting FEN..."
-                              className="w-full rounded border border-white/10 bg-[#0A0B0E] px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 outline-none focus:border-teal-400/50"
-                            />
-                          )}
+                          </div>
+                          <p className="text-[10px] text-zinc-500 leading-snug">
+                            {getVariantMeta(ruleVariant).description}
+                          </p>
                         </div>
+
+                        {/* Starting Position / Odds (when Standard Chess) */}
+                        {ruleVariant === 'standard' && (
+                          <div className="space-y-1.5">
+                            <label className="block text-[11px] text-zinc-400">
+                              Starting Setup / Odds
+                            </label>
+                            <select
+                              value={variantId}
+                              onChange={(e) => setVariantId(e.target.value)}
+                              className="w-full rounded border border-white/10 bg-[#0A0B0E] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-teal-400/50"
+                            >
+                              {VARIANT_PRESETS.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.label}
+                                </option>
+                              ))}
+                            </select>
+                            {variantId === 'custom' && (
+                              <input
+                                type="text"
+                                value={customStartFen}
+                                onChange={(e) => setCustomStartFen(e.target.value)}
+                                placeholder="Paste starting FEN..."
+                                className="w-full rounded border border-white/10 bg-[#0A0B0E] px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 outline-none focus:border-teal-400/50"
+                              />
+                            )}
+                          </div>
+                        )}
 
                         {/* Visibility & Rules */}
                         <div className="grid grid-cols-2 gap-1.5">
@@ -2334,6 +2615,16 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                         <Download className="h-3.5 w-3.5 text-zinc-400" />
                         <span>Export PGN</span>
                       </button>
+                      {replayMatchEntry && (
+                        <button
+                          type="button"
+                          onClick={() => setReplayOpen(true)}
+                          className="col-span-2 flex h-8 items-center justify-center gap-1.5 rounded border border-amber-400/30 bg-amber-500/15 px-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
+                        >
+                          <PlaySquare className="h-3.5 w-3.5" />
+                          <span>Replay Scrubber &amp; AI Blunder</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenInAnalysis(exportBundle.pgn, `Online 1v1 (${room.code})`)}
@@ -2443,7 +2734,7 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
           ) : (
             /* LOCAL PASS & PLAY SIDEBAR */
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="border-b border-white/[0.08] bg-[#0F1117] p-3 space-y-2">
+              <div className="border-b border-white/[0.08] bg-[#0F1117] p-3 space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-display font-semibold text-zinc-100">
                     Over-the-Board 1v1
@@ -2451,6 +2742,22 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                   <span className="font-mono text-zinc-400">
                     {openingInfo.eco} · {openingInfo.name}
                   </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1">
+                  {CHESS_VARIANTS.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => handleLocalReset(v.id)}
+                      className={`rounded border px-1 py-1 text-[10px] font-semibold transition-colors ${
+                        localVariant === v.id
+                          ? 'border-teal-400/50 bg-teal-500/15 text-teal-200'
+                          : 'border-white/10 bg-[#0A0B0E] text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {v.shortLabel}
+                    </button>
+                  ))}
                 </div>
                 <label className="flex cursor-pointer items-center justify-between text-xs text-zinc-300">
                   <span>Auto-flip board after each move</span>
@@ -2538,6 +2845,16 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
                   <Download className="h-3.5 w-3.5 text-zinc-400" />
                   <span>Export PGN</span>
                 </button>
+                {replayMatchEntry && (
+                  <button
+                    type="button"
+                    onClick={() => setReplayOpen(true)}
+                    className="col-span-2 flex h-8 items-center justify-center gap-1.5 rounded border border-amber-400/30 bg-amber-500/15 px-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap"
+                  >
+                    <PlaySquare className="h-3.5 w-3.5" />
+                    <span>Replay Scrubber &amp; AI Blunder</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onOpenInAnalysis(exportBundle.pgn, 'Local 1v1 Match')}
@@ -2558,6 +2875,15 @@ export const Online1v1Workspace: React.FC<Online1v1WorkspaceProps> = ({
             </div>
           )}
         </aside>
+      )}
+
+      {replayOpen && replayMatchEntry && (
+        <MatchReplayModal
+          match={replayMatchEntry}
+          settings={settings}
+          onClose={() => setReplayOpen(false)}
+          onOpenInAnalysis={onOpenInAnalysis}
+        />
       )}
     </div>
   );

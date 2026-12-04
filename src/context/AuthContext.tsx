@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type {
   BoardThemeId,
+  ChessVariantId,
+  DirectChallengeInvite,
   FlairId,
   GlobalAnnouncement,
   PieceThemeId,
@@ -12,6 +14,13 @@ import type {
 
 export type AuthUserAccount = PublicUserAccount;
 
+export interface AcceptedDirectChallengeMatch {
+  code: string;
+  seat: 'w' | 'b';
+  playerToken: string;
+  playerName: string;
+}
+
 interface AuthContextValue {
   user: AuthUserAccount | null;
   authToken: string | null;
@@ -19,6 +28,12 @@ interface AuthContextValue {
   authModalOpen: boolean;
   authModalTab: 'login' | 'register';
   adminModalOpen: boolean;
+  friendsDrawerOpen: boolean;
+  friendsVersion: number;
+  doubleXpUntilMs: number;
+  pendingIncomingChallenges: DirectChallengeInvite[];
+  pendingAcceptedMatch: AcceptedDirectChallengeMatch | null;
+  challengeFeedback: { kind: 'info' | 'error'; text: string } | null;
   activeAnnouncement: GlobalAnnouncement | null;
   dismissAnnouncement: (id: string) => void;
   setActiveAnnouncement: (ann: GlobalAnnouncement | null) => void;
@@ -27,6 +42,12 @@ interface AuthContextValue {
   setAuthModalTab: (tab: 'login' | 'register') => void;
   openAdminModal: () => void;
   closeAdminModal: () => void;
+  openFriendsDrawer: () => void;
+  closeFriendsDrawer: () => void;
+  clearPendingAcceptedMatch: () => void;
+  clearChallengeFeedback: () => void;
+  sendDirectChallenge: (targetUserId: string, variant: ChessVariantId, timeControlId: string) => boolean;
+  respondDirectChallenge: (challengeId: string, accept: boolean) => void;
   login: (username: string, password: string) => Promise<void>;
   register: (username: string, password: string, skillTier: StarterSkillTier) => Promise<void>;
   signOut: () => void;
@@ -107,18 +128,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register'>('login');
   const [adminModalOpen, setAdminModalOpen] = useState<boolean>(false);
+  const [friendsDrawerOpen, setFriendsDrawerOpen] = useState<boolean>(false);
+  const [friendsVersion, setFriendsVersion] = useState<number>(0);
+  const [doubleXpUntilMs, setDoubleXpUntilMs] = useState<number>(0);
+  const [pendingIncomingChallenges, setPendingIncomingChallenges] = useState<DirectChallengeInvite[]>([]);
+  const [pendingAcceptedMatch, setPendingAcceptedMatch] = useState<AcceptedDirectChallengeMatch | null>(null);
+  const [challengeFeedback, setChallengeFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [activeAnnouncement, setActiveAnnouncementState] = useState<GlobalAnnouncement | null>(null);
   const [dismissedAnnId, setDismissedAnnId] = useState<string | null>(null);
 
-  const applyAuthSession = useCallback((nextToken: string | null, nextUser: AuthUserAccount | null) => {
-    tokenRef.current = nextToken;
-    setAuthToken(nextToken);
-    setUser(nextUser);
-    writeStoredAuthSession(nextToken, nextUser);
-    if (!nextUser || nextUser.role !== 'owner') {
-      setAdminModalOpen(false);
-    }
+  const passiveWsRef = useRef<WebSocket | null>(null);
+
+  const sendPresenceAuth = useCallback((sock: WebSocket | null, tok: string | null) => {
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    sock.send(
+      JSON.stringify({
+        type: 'presence:auth',
+        authToken: tok || null,
+      })
+    );
   }, []);
+
+  const applyAuthSession = useCallback(
+    (nextToken: string | null, nextUser: AuthUserAccount | null) => {
+      tokenRef.current = nextToken;
+      setAuthToken(nextToken);
+      setUser(nextUser);
+      writeStoredAuthSession(nextToken, nextUser);
+      sendPresenceAuth(passiveWsRef.current, nextToken);
+      if (!nextUser) {
+        setPendingIncomingChallenges([]);
+      }
+      if (!nextUser || nextUser.role !== 'owner') {
+        setAdminModalOpen(false);
+      }
+    },
+    [sendPresenceAuth]
+  );
 
   const applyUserUpdate = useCallback((nextUser: AuthUserAccount) => {
     setUser(nextUser);
@@ -127,7 +173,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
-  // Passive global announcement listener
+  // Passive global announcement + presence + double XP + direct challenge listener
   useEffect(() => {
     let cancelled = false;
     let ws: WebSocket | null = null;
@@ -147,18 +193,76 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const sock = new WebSocket(`${proto}//${window.location.host}/ws/lobby?passive=1`);
       ws = sock;
+      passiveWsRef.current = sock;
+
+      sock.onopen = () => {
+        if (tokenRef.current) {
+          sendPresenceAuth(sock, tokenRef.current);
+        }
+      };
 
       sock.onmessage = (evt) => {
         try {
           const payload = JSON.parse(evt.data) as {
             type?: string;
             announcement?: GlobalAnnouncement | null;
+            doubleXpUntilMs?: number;
+            invite?: DirectChallengeInvite;
+            challengeId?: string;
+            byUsername?: string;
+            error?: string;
+            code?: string;
+            seat?: 'w' | 'b';
+            playerToken?: string;
+            playerName?: string;
           };
           if (payload.type === 'announcement:update') {
             setActiveAnnouncementState(payload.announcement ?? null);
             if (payload.announcement) {
               setDismissedAnnId((prev) => (prev === payload.announcement?.id ? prev : null));
             }
+          } else if (payload.type === 'doublexp:update') {
+            setDoubleXpUntilMs(typeof payload.doubleXpUntilMs === 'number' ? payload.doubleXpUntilMs : 0);
+          } else if (payload.type === 'friends:refresh') {
+            setFriendsVersion((v) => v + 1);
+          } else if (payload.type === 'challenge:incoming' && payload.invite) {
+            const incoming = payload.invite;
+            setPendingIncomingChallenges((prev) => [
+              incoming,
+              ...prev.filter((c) => c.id !== incoming.id && c.expiresAt > Date.now()),
+            ]);
+          } else if (payload.type === 'challenge:sent' && payload.invite) {
+            setChallengeFeedback({
+              kind: 'info',
+              text: 'Challenge sent! Waiting for opponent to accept...',
+            });
+          } else if (payload.type === 'challenge:declined') {
+            setChallengeFeedback({
+              kind: 'info',
+              text: `${payload.byUsername || 'Opponent'} declined your challenge.`,
+            });
+          } else if (payload.type === 'challenge:error') {
+            setChallengeFeedback({
+              kind: 'error',
+              text: payload.error || 'Unable to send challenge.',
+            });
+          } else if (
+            payload.type === 'challenge:accepted' &&
+            payload.code &&
+            payload.seat &&
+            payload.playerToken
+          ) {
+            if (payload.challengeId) {
+              setPendingIncomingChallenges((prev) => prev.filter((c) => c.id !== payload.challengeId));
+            }
+            setChallengeFeedback(null);
+            setFriendsDrawerOpen(false);
+            setPendingAcceptedMatch({
+              code: payload.code,
+              seat: payload.seat,
+              playerToken: payload.playerToken,
+              playerName: payload.playerName || 'Player',
+            });
           }
         } catch {
           // ignore malformed frame
@@ -166,6 +270,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       sock.onclose = () => {
+        if (passiveWsRef.current === sock) {
+          passiveWsRef.current = null;
+        }
         if (cancelled) return;
         ws = null;
         reconnectTimer = window.setTimeout(connectPassive, 4000);
@@ -174,15 +281,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     connectPassive();
 
+    const expireTimer = window.setInterval(() => {
+      const now = Date.now();
+      setPendingIncomingChallenges((prev) => {
+        const filtered = prev.filter((c) => c.expiresAt > now);
+        return filtered.length === prev.length ? prev : filtered;
+      });
+    }, 2000);
+
     return () => {
       cancelled = true;
+      window.clearInterval(expireTimer);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (ws) {
         ws.close();
         ws = null;
       }
+      if (passiveWsRef.current === ws) {
+        passiveWsRef.current = null;
+      }
     };
-  }, []);
+  }, [sendPresenceAuth]);
 
   const openAuthModal = useCallback((tab: 'login' | 'register' = 'login') => {
     setAuthModalTab(tab);
@@ -199,6 +318,63 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const closeAdminModal = useCallback(() => {
     setAdminModalOpen(false);
+  }, []);
+
+  const openFriendsDrawer = useCallback(() => {
+    setFriendsDrawerOpen(true);
+  }, []);
+
+  const closeFriendsDrawer = useCallback(() => {
+    setFriendsDrawerOpen(false);
+  }, []);
+
+  const clearPendingAcceptedMatch = useCallback(() => {
+    setPendingAcceptedMatch(null);
+  }, []);
+
+  const clearChallengeFeedback = useCallback(() => {
+    setChallengeFeedback(null);
+  }, []);
+
+  const sendDirectChallenge = useCallback(
+    (targetUserId: string, variant: ChessVariantId, timeControlId: string): boolean => {
+      const sock = passiveWsRef.current;
+      const tok = tokenRef.current;
+      if (!tok) {
+        setChallengeFeedback({ kind: 'error', text: 'Sign in to send direct challenges.' });
+        return false;
+      }
+      if (!sock || sock.readyState !== WebSocket.OPEN) {
+        setChallengeFeedback({ kind: 'error', text: 'Lobby connection is reconnecting. Try again in a moment.' });
+        return false;
+      }
+      sock.send(
+        JSON.stringify({
+          type: 'challenge:send',
+          authToken: tok,
+          targetUserId,
+          variant,
+          timeControlId,
+        })
+      );
+      return true;
+    },
+    []
+  );
+
+  const respondDirectChallenge = useCallback((challengeId: string, accept: boolean) => {
+    setPendingIncomingChallenges((prev) => prev.filter((c) => c.id !== challengeId));
+    const sock = passiveWsRef.current;
+    const tok = tokenRef.current;
+    if (!tok || !sock || sock.readyState !== WebSocket.OPEN) return;
+    sock.send(
+      JSON.stringify({
+        type: 'challenge:respond',
+        authToken: tok,
+        challengeId,
+        accept,
+      })
+    );
   }, []);
 
   const dismissAnnouncement = useCallback((id: string) => {
@@ -471,6 +647,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setAuthModalTab,
         openAdminModal,
         closeAdminModal,
+        friendsDrawerOpen,
+        friendsVersion,
+        doubleXpUntilMs,
+        pendingIncomingChallenges,
+        pendingAcceptedMatch,
+        challengeFeedback,
+        openFriendsDrawer,
+        closeFriendsDrawer,
+        clearPendingAcceptedMatch,
+        clearChallengeFeedback,
+        sendDirectChallenge,
+        respondDirectChallenge,
         login,
         register,
         signOut,

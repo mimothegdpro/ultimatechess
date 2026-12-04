@@ -146,6 +146,11 @@ export const LeaderboardWorkspace: React.FC = () => {
                   <Medal className="h-7 w-7 text-zinc-300" />
                 </div>
                 <div className="flex items-center gap-1.5 font-bold text-zinc-100 text-base">
+                  {topThree[1].clanTag && (
+                    <span className="rounded bg-amber-500/15 border border-amber-400/30 px-1 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                      [{topThree[1].clanTag}]
+                    </span>
+                  )}
                   <span>{topThree[1].username}</span>
                   {topThree[1].role === 'owner' && <OwnerRoleBadge compact />}
                   {topThree[1].flair && <FlairIcon flair={topThree[1].flair} className="h-4 w-4" />}
@@ -172,6 +177,11 @@ export const LeaderboardWorkspace: React.FC = () => {
                   <Crown className="h-9 w-9 text-amber-400" />
                 </div>
                 <div className="flex items-center gap-1.5 font-bold text-zinc-100 text-lg">
+                  {topThree[0].clanTag && (
+                    <span className="rounded bg-amber-500/20 border border-amber-400/35 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                      [{topThree[0].clanTag}]
+                    </span>
+                  )}
                   <span>{topThree[0].username}</span>
                   {topThree[0].role === 'owner' && <OwnerRoleBadge compact />}
                   {topThree[0].flair && <FlairIcon flair={topThree[0].flair} className="h-5 w-5" />}
@@ -202,6 +212,11 @@ export const LeaderboardWorkspace: React.FC = () => {
                   <Medal className="h-7 w-7 text-amber-600" />
                 </div>
                 <div className="flex items-center gap-1.5 font-bold text-zinc-100 text-base">
+                  {topThree[2].clanTag && (
+                    <span className="rounded bg-amber-500/15 border border-amber-400/30 px-1 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                      [{topThree[2].clanTag}]
+                    </span>
+                  )}
                   <span>{topThree[2].username}</span>
                   {topThree[2].role === 'owner' && <OwnerRoleBadge compact />}
                   {topThree[2].flair && <FlairIcon flair={topThree[2].flair} className="h-4 w-4" />}
@@ -271,6 +286,11 @@ export const LeaderboardWorkspace: React.FC = () => {
                       </td>
                       <td className="py-3.5 px-3">
                         <div className="flex items-center gap-2">
+                          {player.clanTag && (
+                            <span className="rounded bg-amber-500/15 border border-amber-400/30 px-1 py-0.5 font-mono text-[10px] font-bold text-amber-300 shrink-0">
+                              [{player.clanTag}]
+                            </span>
+                          )}
                           <span
                             className={`font-semibold ${
                               isOwnerPlayer ? 'text-amber-300 font-bold' : 'text-zinc-100'

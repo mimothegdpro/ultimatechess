@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Chess } from 'chess.js';
 import { AlertTriangle } from 'lucide-react';
 import type {
   AnimationSpeedId,
   BoardThemeId,
+  ChessVariantId,
   MoveClassification,
   MoveInputMode,
   PieceThemeId,
   RippleAccentId,
 } from '../../types/chess';
 import { CLASSIFICATION_META } from '../../utils/moveClassifier';
+import {
+  getVariantLegalMoves,
+  isKingInCheckVariant,
+  parseFenState,
+} from '../../utils/variants';
 import { ChessPieceSvg, ClassificationIcon, type SvgPieceColor, type SvgPieceType } from './ChessPieceSvg';
 
 export const BOARD_THEME_COLORS: Record<BoardThemeId, { light: string; dark: string; border: string }> = {
@@ -26,6 +31,10 @@ export const BOARD_THEME_COLORS: Record<BoardThemeId, { light: string; dark: str
   obsidian: { light: '#525866', dark: '#282c35', border: '#1a1d24' },
   'founders-gold': { light: '#f3dfac', dark: '#8f6a2b', border: '#b5883d' },
   'celestial-gold': { light: '#ffe694', dark: '#1b1824', border: '#f59e0b' },
+  'boss-inferno': { light: '#f4d5c6', dark: '#8e2e24', border: '#f97316' },
+  'boss-void': { light: '#cbd5e1', dark: '#312e59', border: '#a855f7' },
+  'boss-aurelia': { light: '#fde68a', dark: '#422b12', border: '#fbbf24' },
+  'clan-banner-gold': { light: '#dcefe3', dark: '#1e5b47', border: '#f59e0b' },
 };
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
@@ -147,6 +156,9 @@ interface ChessBoardStageProps {
   highlightLastMove?: boolean;
   premoveResetKey?: string | number;
   onPremoveChange?: (premove: [string, string] | null) => void;
+  variant?: ChessVariantId;
+  startFen?: string;
+  explosionSquares?: string[];
 }
 
 interface DragVisualState {
@@ -188,6 +200,9 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
   moveInputMode = 'both',
   showLegalMoves = true,
   highlightLastMove = true,
+  variant = 'standard',
+  startFen,
+  explosionSquares = [],
 }) => {
   const boardRef = useRef<HTMLDivElement | null>(null);
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
@@ -215,15 +230,13 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
     };
   }, []);
 
-  const chess = useMemo(() => {
-    try {
-      return new Chess(fen);
-    } catch {
-      return new Chess();
-    }
-  }, [fen]);
+  const parsedFen = useMemo(() => parseFenState(fen), [fen]);
+  const allLegalMoves = useMemo(
+    () => (interactive ? getVariantLegalMoves(fen, variant, { startFen }) : []),
+    [fen, interactive, startFen, variant]
+  );
 
-  const turnColor = chess.turn() === 'w' ? 'white' : 'black';
+  const turnColor = parsedFen.turn === 'w' ? 'white' : 'black';
   const isPlayersTurn = interactive && (allowedTurnColor === 'both' || allowedTurnColor === turnColor);
 
   // Reset pending selection/promotion if FEN changes underneath
@@ -283,34 +296,33 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
   }, [fen, lastMove, orientation, animationSpeed]);
 
   // Detect check & locate threatened King square
-  const inCheck = chess.inCheck();
-  const isCheckmate = inCheck && chess.isCheckmate();
+  const inCheck = useMemo(
+    () => isKingInCheckVariant(parsedFen.board, parsedFen.turn, variant),
+    [parsedFen.board, parsedFen.turn, variant]
+  );
+  const isCheckmate = useMemo(() => {
+    if (!inCheck) return false;
+    return getVariantLegalMoves(fen, variant, { startFen }).length === 0;
+  }, [fen, inCheck, startFen, variant]);
+
   const checkedKingSquare = useMemo(() => {
     if (!inCheck) return null;
-    const targetColor = chess.turn();
-    const board = chess.board();
-    for (let r = 0; r < 8; r++) {
-      for (let f = 0; f < 8; f++) {
-        const cell = board[r][f];
-        if (cell && cell.type === 'k' && cell.color === targetColor) {
-          return `${FILES[f]}${RANKS[r]}`;
-        }
-      }
+    for (const [sq, p] of Object.entries(parsedFen.board)) {
+      if (p.type === 'k' && p.color === parsedFen.turn) return sq;
     }
     return null;
-  }, [chess, inCheck]);
+  }, [parsedFen.board, parsedFen.turn, inCheck]);
 
   const getLegalDestinationsFor = useCallback(
     (sq: string | null): Set<string> => {
       if (!sq || !isPlayersTurn) return new Set<string>();
-      try {
-        const moves = chess.moves({ square: sq as never, verbose: true });
-        return new Set(moves.map((m) => m.to));
-      } catch {
-        return new Set<string>();
+      const set = new Set<string>();
+      for (const m of allLegalMoves) {
+        if (m.from === sq) set.add(m.to);
       }
+      return set;
     },
-    [chess, isPlayersTurn]
+    [allLegalMoves, isPlayersTurn]
   );
 
   const legalDestinations = useMemo(
@@ -344,38 +356,29 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
 
   const executeOrPromptMove = useCallback(
     (from: string, to: string, fromDrag = false): boolean => {
-      const legal = getLegalDestinationsFor(from);
-      if (!legal.has(to)) return false;
+      const matching = allLegalMoves.filter((m) => m.from === from && m.to === to);
+      if (matching.length === 0) return false;
 
-      try {
-        const piece = chess.get(from as never);
-        const isPawn = piece?.type === 'p';
-        const targetRank = to[1];
-        if (
-          isPawn &&
-          ((piece.color === 'w' && targetRank === '8') || (piece.color === 'b' && targetRank === '1'))
-        ) {
-          if (autoQueen) {
-            if (fromDrag) lastDropRef.current = { from, to };
-            onMove({ from, to, promotion: 'q' });
-            setSelectedSquare(null);
-            return true;
-          }
-          setPendingPromotion({ from, to, color: piece.color });
+      const piece = parsedFen.board[from];
+      const hasPromotion = matching.some((m) => Boolean(m.promotion));
+      if (hasPromotion && piece) {
+        if (autoQueen) {
+          if (fromDrag) lastDropRef.current = { from, to };
+          onMove({ from, to, promotion: 'q' });
           setSelectedSquare(null);
           return true;
         }
-
-        if (fromDrag) lastDropRef.current = { from, to };
-        onMove({ from, to });
+        setPendingPromotion({ from, to, color: piece.color });
         setSelectedSquare(null);
         return true;
-      } catch {
-        setSelectedSquare(null);
-        return false;
       }
+
+      if (fromDrag) lastDropRef.current = { from, to };
+      onMove({ from, to });
+      setSelectedSquare(null);
+      return true;
     },
-    [autoQueen, chess, getLegalDestinationsFor, onMove]
+    [allLegalMoves, autoQueen, onMove, parsedFen.board]
   );
 
   const handleTapSquare = useCallback(
@@ -392,14 +395,14 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
         return;
       }
 
-      const piece = chess.get(square as never);
-      if (piece && piece.color === chess.turn()) {
+      const piece = parsedFen.board[square];
+      if (piece && piece.color === parsedFen.turn) {
         setSelectedSquare(square);
       } else {
         setSelectedSquare(null);
       }
     },
-    [chess, executeOrPromptMove, isPlayersTurn, legalDestinations, moveInputMode, selectedSquare]
+    [executeOrPromptMove, isPlayersTurn, legalDestinations, moveInputMode, parsedFen.board, parsedFen.turn, selectedSquare]
   );
 
   const handleBoardPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -476,8 +479,8 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
 
     const rect = boardRef.current.getBoundingClientRect();
     const sqPx = rect.width / 8;
-    const piece = blindfoldMode ? null : chess.get(startSq as never);
-    const canDragPiece = moveInputMode !== 'click' && Boolean(piece && piece.color === chess.turn());
+    const piece = blindfoldMode ? null : parsedFen.board[startSq] || null;
+    const canDragPiece = moveInputMode !== 'click' && Boolean(piece && piece.color === parsedFen.turn);
 
     cleanupListenersRef.current?.();
     const startX = e.clientX;
@@ -652,7 +655,7 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
           displayFiles.map((file, fIdx) => {
             const square = `${file}${rank}`;
             const isLight = (rIdx + fIdx) % 2 === 0;
-            const piece = blindfoldMode ? null : chess.get(square as never);
+            const piece = blindfoldMode ? null : parsedFen.board[square] || null;
             const isSelected = selectedSquare === square;
             const isLegalDest = legalDestinations.has(square);
             const isLastMove =
@@ -661,6 +664,8 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
             const isDragHoverLegal = Boolean(dragVisual && dragVisual.hoverSq === square && isLegalDest);
             const isCheckedKingSq = checkedKingSquare === square;
             const markedColor = markedSquares[square];
+            const isKothHill = variant === 'koth' && (square === 'd4' || square === 'e4' || square === 'd5' || square === 'e5');
+            const isExploded = variant === 'atomic' && explosionSquares.includes(square);
 
             const glide =
               activeGlide && activeGlide.square === square && !isDraggingThisSource
@@ -677,6 +682,15 @@ export const ChessBoardStage: React.FC<ChessBoardStageProps> = ({
                 }`}
                 style={{ backgroundColor: baseSquareHex }}
               >
+                {/* KOTH Hill center throne marker */}
+                {isKothHill && (
+                  <div className="pointer-events-none absolute inset-[10%] z-[2] rounded-sm border border-dashed border-amber-400/55 bg-amber-500/10" />
+                )}
+
+                {/* Atomic blast highlight */}
+                {isExploded && (
+                  <div className="pointer-events-none absolute inset-0 z-[4] animate-pulse bg-orange-500/45 ring-1 ring-inset ring-red-400/80" />
+                )}
                 {/* Selected / Last-Move highlight overlay preserving crisp square contrast */}
                 {(isSelected || isLastMove) && (
                   <div

@@ -6,20 +6,28 @@ import type { Request, Response } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { Chess } from 'chess.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import bcrypt from 'bcryptjs';
 import type {
   ActivityFeedItem,
+  AdminServerStats,
   AnimationSpeedId,
   ArenaTournament,
   BoardThemeId,
+  ChessVariantId,
+  ClanProfile,
+  DailyQuestItem,
+  DirectChallengeInvite,
   FlairId,
+  FriendSummary,
   GlobalAnnouncement,
   LeaderboardEntry,
+  MatchHistoryEntry,
   MoveInputMode,
   PieceThemeId,
+  PromoCodeRecord,
   PublicUserAccount,
   RippleAccentId,
   StarterSkillTier,
@@ -28,6 +36,7 @@ import type {
   TournamentPlayer,
   UserPreferences,
   UserRole,
+  WeeklyClanLeaderboardEntry,
 } from './src/types/chess.ts';
 import {
   ALL_CATALOG_ITEM_KEYS,
@@ -41,6 +50,15 @@ import {
   isValidHighlight,
   isValidPieceTheme,
 } from './src/data/cosmetics.ts';
+import { BOSS_GAUNTLET_STAGES, findBossStageById } from './src/data/bossGauntlet.ts';
+import {
+  applyVariantMove,
+  generateChess960Fen,
+  getVariantMeta,
+  isValidChessVariant,
+  parseFenState,
+  pickVariantBotMove,
+} from './src/utils/variants.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,6 +125,14 @@ interface HelperRequestBody {
     gameStatus?: string;
     movesCount?: number;
   };
+  blunderContext?: {
+    ply?: number;
+    fenBefore?: string;
+    playedSan?: string;
+    bestMoveSan?: string;
+    evalDropText?: string;
+  };
+  variant?: string;
   history?: HelperHistoryItem[];
 }
 
@@ -124,7 +150,7 @@ function sanitizePlayerRating(val: unknown): number | null {
 }
 
 // ============================================================================
-// SERVER-SIDE USER ACCOUNTS, COSMETICS, EVENTS & OWNER ADMIN (users.json)
+// SERVER-SIDE USER ACCOUNTS, COSMETICS, CLANS, QUESTS & ADMIN (users.json)
 // ============================================================================
 interface StoredUserAccount {
   id: string;
@@ -147,6 +173,15 @@ interface StoredUserAccount {
   eventCurrency: number;
   infiniteUnlock: boolean;
   defeatedBots: string[];
+  bossStageCleared: number;
+  matchHistory: MatchHistoryEntry[];
+  dailyQuestsDate: string;
+  dailyQuests: DailyQuestItem[];
+  friends: string[];
+  friendRequestsIn: string[];
+  friendRequestsOut: string[];
+  clanId: string | null;
+  redeemedCodes: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -206,14 +241,126 @@ function normalizeUserPreferences(raw?: Partial<UserPreferences> | null): UserPr
 }
 
 const USERS_FILE_PATH = path.resolve(__dirname, 'users.json');
+const CLANS_FILE_PATH = path.resolve(__dirname, 'clans.json');
+const SERVER_STATE_FILE_PATH = path.resolve(__dirname, 'server_state.json');
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const USERNAME_PATTERN = /^[a-zA-Z0-9 _\-.]{2,24}$/;
 
 const usersById = new Map<string, StoredUserAccount>();
 const usersByLower = new Map<string, StoredUserAccount>();
+const clansById = new Map<string, ClanProfile>();
+const promoCodesByCode = new Map<string, PromoCodeRecord>();
+const pendingChallenges = new Map<string, DirectChallengeInvite>();
+
 let usersWriteChain: Promise<void> = Promise.resolve();
+let clansWriteChain: Promise<void> = Promise.resolve();
+let serverStateWriteChain: Promise<void> = Promise.resolve();
 let activeAnnouncement: GlobalAnnouncement | null = null;
+
+function getUtcDateKey(ms = Date.now()): string {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+function getUtcWeekKey(ms = Date.now()): string {
+  const d = new Date(ms);
+  const utcDay = d.getUTCDay();
+  const sunday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - utcDay));
+  return `${sunday.getUTCFullYear()}-W${getUtcDateKey(sunday.getTime())}`;
+}
+
+let serverMeta = {
+  doubleXpUntilMs: 0,
+  totalGamesPlayed: 0,
+  lastWeekKey: getUtcWeekKey(),
+};
+
+function getDoubleXpMultiplier(): number {
+  return Date.now() < serverMeta.doubleXpUntilMs ? 2 : 1;
+}
+
+function buildDefaultDailyQuests(dateKey: string): DailyQuestItem[] {
+  return [
+    {
+      id: `q_puzzles_${dateKey}`,
+      kind: 'puzzles',
+      title: 'Tactical Warmup',
+      description: 'Solve 5 tactical puzzles in Puzzle Center',
+      target: 5,
+      progress: 0,
+      rewardSparks: 60,
+      rewardElo: 6,
+      claimed: false,
+    },
+    {
+      id: `q_bots_${dateKey}`,
+      kind: 'bots',
+      title: 'Gauntlet Hunter',
+      description: 'Defeat 2 Classic or Boss Bots',
+      target: 2,
+      progress: 0,
+      rewardSparks: 85,
+      rewardElo: 10,
+      claimed: false,
+    },
+    {
+      id: `q_online_${dateKey}`,
+      kind: 'variant_or_online',
+      title: 'Arena & Variant Explorer',
+      description: 'Finish 1 Online 1v1, Variant, or Arena match',
+      target: 1,
+      progress: 0,
+      rewardSparks: 75,
+      rewardElo: 12,
+      claimed: false,
+    },
+  ];
+}
+
+function ensureDailyQuestsForUser(user: StoredUserAccount): boolean {
+  const today = getUtcDateKey();
+  if (user.dailyQuestsDate !== today || !Array.isArray(user.dailyQuests) || user.dailyQuests.length === 0) {
+    user.dailyQuestsDate = today;
+    user.dailyQuests = buildDefaultDailyQuests(today);
+    return true;
+  }
+  return false;
+}
+
+function advanceDailyQuest(user: StoredUserAccount, questKind: DailyQuestItem['kind'], delta = 1): void {
+  ensureDailyQuestsForUser(user);
+  for (const q of user.dailyQuests) {
+    if (q.kind === questKind && !q.claimed && q.progress < q.target) {
+      q.progress = Math.min(q.target, q.progress + delta);
+    }
+  }
+}
+
+function appendUserMatchHistory(user: StoredUserAccount, entry: MatchHistoryEntry): void {
+  if (!Array.isArray(user.matchHistory)) user.matchHistory = [];
+  user.matchHistory.unshift(entry);
+  if (user.matchHistory.length > 40) {
+    user.matchHistory = user.matchHistory.slice(0, 40);
+  }
+}
+
+function getUserClanTag(user: StoredUserAccount | null | undefined): string | null {
+  if (!user || !user.clanId) return null;
+  const clan = clansById.get(user.clanId);
+  return clan ? clan.tag : null;
+}
+
+function awardEventSparks(user: StoredUserAccount, baseAmount: number): number {
+  const mult = getDoubleXpMultiplier();
+  const awarded = Math.max(0, Math.round(baseAmount * mult));
+  const eventActive = Date.now() < THE_BEGINNING_EVENT.endsAtMs || mult > 1;
+  if (eventActive && awarded > 0) {
+    user.eventCurrency = Math.min(9999999, user.eventCurrency + awarded);
+    return awarded;
+  }
+  return 0;
+}
 
 function mergeUniqueStrings(base: string[], extra: string[]): string[] {
   return Array.from(new Set([...base, ...extra]));
@@ -239,9 +386,133 @@ function toPublicUser(u: StoredUserAccount): PublicUserAccount {
     eventCurrency: u.eventCurrency,
     infiniteUnlock: u.infiniteUnlock,
     defeatedBots: u.defeatedBots,
+    bossStageCleared: u.bossStageCleared ?? 0,
+    clanId: u.clanId ?? null,
+    clanTag: getUserClanTag(u),
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
+}
+
+function loadClansFromDisk(): void {
+  try {
+    if (!fs.existsSync(CLANS_FILE_PATH)) return;
+    const raw = fs.readFileSync(CLANS_FILE_PATH, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { clans?: ClanProfile[] };
+    if (!parsed || !Array.isArray(parsed.clans)) return;
+    for (const c of parsed.clans) {
+      if (!c || typeof c.id !== 'string' || typeof c.tag !== 'string' || typeof c.name !== 'string') continue;
+      const validEmblem: ClanProfile['emblem'] =
+        c.emblem === 'crown' || c.emblem === 'flame' || c.emblem === 'swords' ? c.emblem : 'shield';
+      clansById.set(c.id, {
+        id: c.id,
+        tag: c.tag.toUpperCase().slice(0, 4),
+        name: c.name.slice(0, 32),
+        description: typeof c.description === 'string' ? c.description.slice(0, 140) : '',
+        emblem: validEmblem,
+        leaderId: typeof c.leaderId === 'string' ? c.leaderId : '',
+        leaderName: typeof c.leaderName === 'string' ? c.leaderName : 'Founder',
+        memberIds: Array.isArray(c.memberIds) ? c.memberIds.filter((m): m is string => typeof m === 'string') : [],
+        weeklyPoints: typeof c.weeklyPoints === 'number' && Number.isFinite(c.weeklyPoints) ? Math.max(0, c.weeklyPoints) : 0,
+        weeklyWins: typeof c.weeklyWins === 'number' && Number.isFinite(c.weeklyWins) ? Math.max(0, c.weeklyWins) : 0,
+        totalGames: typeof c.totalGames === 'number' && Number.isFinite(c.totalGames) ? Math.max(0, c.totalGames) : 0,
+        weekKey: typeof c.weekKey === 'string' && c.weekKey ? c.weekKey : getUtcWeekKey(),
+        createdAt: typeof c.createdAt === 'number' ? c.createdAt : Date.now(),
+      });
+    }
+  } catch (err) {
+    console.error('Failed to load clans.json:', err instanceof Error ? err.message : err);
+  }
+}
+
+function persistClansToDisk(): Promise<void> {
+  const snapshot = JSON.stringify({ clans: Array.from(clansById.values()) }, null, 2);
+  const tmpPath = `${CLANS_FILE_PATH}.tmp`;
+  clansWriteChain = clansWriteChain
+    .then(async () => {
+      await fs.promises.writeFile(tmpPath, snapshot, 'utf8');
+      await fs.promises.rename(tmpPath, CLANS_FILE_PATH);
+    })
+    .catch((err) => {
+      console.error('Failed to write clans.json:', err instanceof Error ? err.message : err);
+    });
+  return clansWriteChain;
+}
+
+function loadServerStateFromDisk(): void {
+  try {
+    if (!fs.existsSync(SERVER_STATE_FILE_PATH)) return;
+    const raw = fs.readFileSync(SERVER_STATE_FILE_PATH, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      doubleXpUntilMs?: number;
+      totalGamesPlayed?: number;
+      lastWeekKey?: string;
+      promoCodes?: PromoCodeRecord[];
+    };
+    if (typeof parsed.doubleXpUntilMs === 'number' && Number.isFinite(parsed.doubleXpUntilMs)) {
+      serverMeta.doubleXpUntilMs = parsed.doubleXpUntilMs;
+    }
+    if (typeof parsed.totalGamesPlayed === 'number' && Number.isFinite(parsed.totalGamesPlayed)) {
+      serverMeta.totalGamesPlayed = Math.max(0, parsed.totalGamesPlayed);
+    }
+    if (typeof parsed.lastWeekKey === 'string' && parsed.lastWeekKey) {
+      serverMeta.lastWeekKey = parsed.lastWeekKey;
+    }
+    if (Array.isArray(parsed.promoCodes)) {
+      for (const p of parsed.promoCodes) {
+        if (!p || typeof p.code !== 'string') continue;
+        promoCodesByCode.set(p.code.toUpperCase(), {
+          code: p.code.toUpperCase(),
+          sparks: typeof p.sparks === 'number' ? Math.max(0, p.sparks) : 0,
+          catalogKey: typeof p.catalogKey === 'string' ? p.catalogKey : null,
+          maxUses: typeof p.maxUses === 'number' ? Math.max(1, p.maxUses) : 100,
+          uses: typeof p.uses === 'number' ? Math.max(0, p.uses) : 0,
+          createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
+          createdBy: typeof p.createdBy === 'string' ? p.createdBy : 'hp12lolol',
+        });
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load server_state.json:', err instanceof Error ? err.message : err);
+  }
+}
+
+function persistServerStateToDisk(): Promise<void> {
+  const snapshot = JSON.stringify(
+    {
+      doubleXpUntilMs: serverMeta.doubleXpUntilMs,
+      totalGamesPlayed: serverMeta.totalGamesPlayed,
+      lastWeekKey: serverMeta.lastWeekKey,
+      promoCodes: Array.from(promoCodesByCode.values()),
+    },
+    null,
+    2
+  );
+  const tmpPath = `${SERVER_STATE_FILE_PATH}.tmp`;
+  serverStateWriteChain = serverStateWriteChain
+    .then(async () => {
+      await fs.promises.writeFile(tmpPath, snapshot, 'utf8');
+      await fs.promises.rename(tmpPath, SERVER_STATE_FILE_PATH);
+    })
+    .catch((err) => {
+      console.error('Failed to write server_state.json:', err instanceof Error ? err.message : err);
+    });
+  return serverStateWriteChain;
+}
+
+function ensureClanWeekCurrent(): void {
+  const currentWeek = getUtcWeekKey();
+  if (serverMeta.lastWeekKey !== currentWeek) {
+    serverMeta.lastWeekKey = currentWeek;
+    for (const clan of clansById.values()) {
+      clan.weeklyPoints = 0;
+      clan.weeklyWins = 0;
+    }
+    void persistClansToDisk();
+    void persistServerStateToDisk();
+  }
 }
 
 function loadUsersFromDisk(): void {
@@ -255,6 +526,7 @@ function loadUsersFromDisk(): void {
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as { users?: unknown }).users)
         ? (parsed as { users: unknown[] }).users
         : [];
+    const todayKey = getUtcDateKey();
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
       const u = item as Partial<StoredUserAccount>;
@@ -273,6 +545,8 @@ function loadUsersFromDisk(): void {
         role === 'owner'
           ? mergeUniqueStrings(unlocked, ALL_CATALOG_ITEM_KEYS)
           : mergeUniqueStrings(unlocked, FREE_DEFAULT_ITEM_KEYS);
+
+      const clanExists = typeof u.clanId === 'string' && clansById.has(u.clanId) ? u.clanId : null;
 
       const normalized: StoredUserAccount = {
         id: u.id,
@@ -299,6 +573,30 @@ function loadUsersFromDisk(): void {
         infiniteUnlock: typeof u.infiniteUnlock === 'boolean' ? u.infiniteUnlock : role === 'owner',
         defeatedBots: Array.isArray(u.defeatedBots)
           ? u.defeatedBots.filter((b): b is string => typeof b === 'string')
+          : [],
+        bossStageCleared:
+          typeof u.bossStageCleared === 'number' && Number.isFinite(u.bossStageCleared)
+            ? Math.max(0, Math.min(10, Math.round(u.bossStageCleared)))
+            : 0,
+        matchHistory: Array.isArray(u.matchHistory) ? u.matchHistory.slice(0, 40) : [],
+        dailyQuestsDate: typeof u.dailyQuestsDate === 'string' && u.dailyQuestsDate === todayKey ? todayKey : todayKey,
+        dailyQuests:
+          typeof u.dailyQuestsDate === 'string' &&
+          u.dailyQuestsDate === todayKey &&
+          Array.isArray(u.dailyQuests) &&
+          u.dailyQuests.length > 0
+            ? u.dailyQuests
+            : buildDefaultDailyQuests(todayKey),
+        friends: Array.isArray(u.friends) ? u.friends.filter((f): f is string => typeof f === 'string') : [],
+        friendRequestsIn: Array.isArray(u.friendRequestsIn)
+          ? u.friendRequestsIn.filter((f): f is string => typeof f === 'string')
+          : [],
+        friendRequestsOut: Array.isArray(u.friendRequestsOut)
+          ? u.friendRequestsOut.filter((f): f is string => typeof f === 'string')
+          : [],
+        clanId: clanExists,
+        redeemedCodes: Array.isArray(u.redeemedCodes)
+          ? u.redeemedCodes.filter((c): c is string => typeof c === 'string')
           : [],
         createdAt: typeof u.createdAt === 'number' ? u.createdAt : Date.now(),
         updatedAt: typeof u.updatedAt === 'number' ? u.updatedAt : Date.now(),
@@ -329,6 +627,7 @@ async function seedOwnerAccount(): Promise<void> {
   const ownerLower = 'hp12lolol';
   const existing = usersByLower.get(ownerLower);
   const now = Date.now();
+  const todayKey = getUtcDateKey(now);
 
   if (existing) {
     existing.role = 'owner';
@@ -345,6 +644,7 @@ async function seedOwnerAccount(): Promise<void> {
       existing.eventCurrency = 999999;
     }
     existing.preferences = normalizeUserPreferences(existing.preferences);
+    ensureDailyQuestsForUser(existing);
     await persistUsersToDisk();
     return;
   }
@@ -371,6 +671,15 @@ async function seedOwnerAccount(): Promise<void> {
     eventCurrency: 999999,
     infiniteUnlock: true,
     defeatedBots: [],
+    bossStageCleared: 10,
+    matchHistory: [],
+    dailyQuestsDate: todayKey,
+    dailyQuests: buildDefaultDailyQuests(todayKey),
+    friends: [],
+    friendRequestsIn: [],
+    friendRequestsOut: [],
+    clanId: null,
+    redeemedCodes: [],
     createdAt: now,
     updatedAt: now,
   };
@@ -454,6 +763,8 @@ function computeNewElo(playerRating: number, opponentRating: number, score: 1 | 
   return Math.max(100, Math.min(4000, playerRating + clampedDelta));
 }
 
+loadClansFromDisk();
+loadServerStateFromDisk();
 loadUsersFromDisk();
 
 // ============================================================================
@@ -485,7 +796,10 @@ interface OnlineRoom {
   createdAt: number;
   updatedAt: number;
   isPublic: boolean;
+  variant: ChessVariantId;
   variantLabel: string;
+  checksCount: { w: number; b: number };
+  lastExplodedSquares: string[];
   allowTakebacks: boolean;
   startFen: string;
   fen: string;
@@ -530,6 +844,46 @@ interface OnlineRoom {
   botTimer?: NodeJS.Timeout | null;
 }
 
+function getVariantStartFen(variant: ChessVariantId, customStartFen?: string): string {
+  if (customStartFen) return customStartFen;
+  if (variant === 'chess960') return generateChess960Fen();
+  return new Chess().fen();
+}
+
+function buildMatchPgn(opts: {
+  whiteName: string;
+  blackName: string;
+  result: string;
+  variant: ChessVariantId;
+  startFen: string;
+  moves: OnlineMoveRecord[];
+  eventLabel?: string;
+}): string {
+  const lines = [
+    `[Event "${opts.eventLabel || 'Chess Studio Match'}"]`,
+    `[Site "Chess Studio"]`,
+    `[Date "${getUtcDateKey().replace(/-/g, '.')}"]`,
+    `[White "${opts.whiteName.replace(/"/g, "'")}"]`,
+    `[Black "${opts.blackName.replace(/"/g, "'")}"]`,
+    `[Result "${opts.result}"]`,
+  ];
+  if (opts.variant !== 'standard') {
+    lines.push(`[Variant "${getVariantMeta(opts.variant).label}"]`);
+  }
+  const defaultFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  if (opts.startFen && opts.startFen !== defaultFen) {
+    lines.push(`[SetUp "1"]`);
+    lines.push(`[FEN "${opts.startFen}"]`);
+  }
+  const tokens: string[] = [];
+  for (let i = 0; i < opts.moves.length; i++) {
+    if (i % 2 === 0) tokens.push(`${Math.floor(i / 2) + 1}.`);
+    tokens.push(opts.moves[i].san);
+  }
+  tokens.push(opts.result);
+  return `${lines.join('\n')}\n\n${tokens.join(' ')}`;
+}
+
 function resolveSeatForToken(room: OnlineRoom, token: string): SeatColor | 'spectator' {
   if (token && token === room.whiteToken) return 'w';
   if (token && token === room.blackToken) return 'b';
@@ -570,15 +924,29 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
     room.guestScore += 0.5;
   }
 
+  serverMeta.totalGamesPlayed += 1;
+  void persistServerStateToDisk();
+
   const whiteUser = room.whiteUserId ? usersById.get(room.whiteUserId) || null : null;
   const blackUser = room.blackUserId ? usersById.get(room.blackUserId) || null : null;
   const sameAccount = Boolean(whiteUser && blackUser && whiteUser.id === blackUser.id);
-  const eventActive = Date.now() < THE_BEGINNING_EVENT.endsAtMs;
+  const now = Date.now();
 
   if (!sameAccount && (whiteUser || blackUser)) {
-    const wPreRating = whiteUser ? whiteUser.rating : 1200;
-    const bPreRating = blackUser ? blackUser.rating : 1200;
-    const now = Date.now();
+    const wPreRating = whiteUser ? whiteUser.rating : room.blackRating || 1200;
+    const bPreRating = blackUser ? blackUser.rating : room.whiteRating || 1200;
+    const pgn = buildMatchPgn({
+      whiteName: room.whiteName,
+      blackName: room.blackName,
+      result: room.result,
+      variant: room.variant,
+      startFen: room.startFen,
+      moves: room.moves,
+      eventLabel: room.tournamentId ? 'Arena Match' : room.variantLabel || 'Online 1v1',
+    });
+
+    ensureClanWeekCurrent();
+    let clanChanged = false;
 
     if (whiteUser) {
       const score: 1 | 0.5 | 0 = room.result === '1-0' ? 1 : room.result === '1/2-1/2' ? 0.5 : 0;
@@ -586,8 +954,33 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
       if (score === 1) whiteUser.wins += 1;
       else if (score === 0) whiteUser.losses += 1;
       else whiteUser.draws += 1;
-      if (eventActive) {
-        whiteUser.eventCurrency += score === 1 ? 30 : score === 0.5 ? 15 : 10;
+      awardEventSparks(whiteUser, score === 1 ? 30 : score === 0.5 ? 15 : 10);
+      advanceDailyQuest(whiteUser, 'variant_or_online', 1);
+      if (room.moves.length >= 2) {
+        appendUserMatchHistory(whiteUser, {
+          id: `mh_${room.code}_${now.toString(36)}_w`,
+          playedAt: now,
+          mode: room.tournamentId ? 'tournament' : 'online',
+          variant: room.variant,
+          variantLabel: room.variantLabel,
+          whiteName: room.whiteName,
+          blackName: room.blackName,
+          whiteRating: room.whiteRating,
+          blackRating: room.blackRating,
+          playerColor: 'w',
+          result: room.result as '1-0' | '0-1' | '1/2-1/2',
+          resultReason: room.resultReason || 'Match ended',
+          startFen: room.startFen,
+          pgn,
+          moves: room.moves.slice(0, 300),
+        });
+      }
+      if (whiteUser.clanId && clansById.has(whiteUser.clanId)) {
+        const clan = clansById.get(whiteUser.clanId)!;
+        clan.totalGames += 1;
+        clan.weeklyPoints += score === 1 ? 25 : score === 0.5 ? 10 : 5;
+        if (score === 1) clan.weeklyWins += 1;
+        clanChanged = true;
       }
       whiteUser.updatedAt = now;
       room.whiteRating = whiteUser.rating;
@@ -599,13 +992,41 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
       if (score === 1) blackUser.wins += 1;
       else if (score === 0) blackUser.losses += 1;
       else blackUser.draws += 1;
-      if (eventActive) {
-        blackUser.eventCurrency += score === 1 ? 30 : score === 0.5 ? 15 : 10;
+      awardEventSparks(blackUser, score === 1 ? 30 : score === 0.5 ? 15 : 10);
+      advanceDailyQuest(blackUser, 'variant_or_online', 1);
+      if (room.moves.length >= 2) {
+        appendUserMatchHistory(blackUser, {
+          id: `mh_${room.code}_${now.toString(36)}_b`,
+          playedAt: now,
+          mode: room.tournamentId ? 'tournament' : 'online',
+          variant: room.variant,
+          variantLabel: room.variantLabel,
+          whiteName: room.whiteName,
+          blackName: room.blackName,
+          whiteRating: room.whiteRating,
+          blackRating: room.blackRating,
+          playerColor: 'b',
+          result: room.result as '1-0' | '0-1' | '1/2-1/2',
+          resultReason: room.resultReason || 'Match ended',
+          startFen: room.startFen,
+          pgn,
+          moves: room.moves.slice(0, 300),
+        });
+      }
+      if (blackUser.clanId && clansById.has(blackUser.clanId)) {
+        const clan = clansById.get(blackUser.clanId)!;
+        clan.totalGames += 1;
+        clan.weeklyPoints += score === 1 ? 25 : score === 0.5 ? 10 : 5;
+        if (score === 1) clan.weeklyWins += 1;
+        clanChanged = true;
       }
       blackUser.updatedAt = now;
       room.blackRating = blackUser.rating;
     }
 
+    if (clanChanged) {
+      void persistClansToDisk();
+    }
     void persistUsersToDisk();
   }
 
@@ -617,7 +1038,7 @@ function recordRoomSeriesOutcome(room: OnlineRoom): void {
     type: 'match_ended',
     title: `${room.whiteName} vs ${room.blackName}`,
     description: `Match concluded (${room.result}): ${room.resultReason || 'Standard finish'}`,
-    badge: room.variantLabel || '1v1',
+    badge: room.variant !== 'standard' ? getVariantMeta(room.variant).shortLabel : room.variantLabel || '1v1',
   });
 }
 
@@ -637,52 +1058,14 @@ const BOT_OPPONENT_PROFILES: Array<{ name: string; ratingOffset: number; flair: 
   { name: 'Mikhail_Attack', ratingOffset: 40, flair: 'tactician-flame', title: 'Wild Striker' },
 ];
 
-function computeBotMove(fen: string, botElo: number = 1200): { from: string; to: string; promotion?: string } | null {
-  const chess = new Chess(fen);
-  const moves = chess.moves({ verbose: true });
-  if (moves.length === 0) return null;
-
-  let randomProb = 0.40;
-  if (botElo >= 2000) randomProb = 0.05;
-  else if (botElo >= 1600) randomProb = 0.12;
-  else if (botElo >= 1200) randomProb = 0.22;
-  else if (botElo >= 900) randomProb = 0.35;
-
-  if (Math.random() < randomProb) {
-    const randomMove = moves[Math.floor(Math.random() * moves.length)];
-    return { from: randomMove.from, to: randomMove.to, promotion: randomMove.promotion };
-  }
-
-  const pieceVals: Record<string, number> = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
-  let bestScore = -999999;
-  let bestMove = moves[0];
-
-  for (const m of moves) {
-    let score = 0;
-    if (m.captured) {
-      score += (pieceVals[m.captured] || 100) * 10 - (pieceVals[m.piece] || 100);
-    }
-    if (m.promotion) {
-      score += 800;
-    }
-    if (['d4', 'e4', 'd5', 'e5', 'c4', 'c5', 'f4', 'f5'].includes(m.to)) {
-      score += 25;
-    }
-    if (m.san.startsWith('O-O')) {
-      score += 45;
-    }
-    if (m.san.includes('+')) {
-      score += 35;
-    }
-    score += Math.floor(Math.random() * 20);
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = m;
-    }
-  }
-
-  return { from: bestMove.from, to: bestMove.to, promotion: bestMove.promotion };
+function computeBotMove(
+  fen: string,
+  botElo: number = 1200,
+  variant: ChessVariantId = 'standard',
+  checksCount: { w: number; b: number } = { w: 0, b: 0 },
+  startFen?: string
+): { from: string; to: string; promotion?: string } | null {
+  return pickVariantBotMove(fen, variant, botElo, { startFen, checksCount });
 }
 
 function createShowcaseExhibitionRoom(): OnlineRoom {
@@ -705,7 +1088,10 @@ function createShowcaseExhibitionRoom(): OnlineRoom {
     createdAt: now,
     updatedAt: now,
     isPublic: true,
+    variant: 'standard',
     variantLabel: 'Featured Blitz 3+2',
+    checksCount: { w: 0, b: 0 },
+    lastExplodedSquares: [],
     allowTakebacks: false,
     startFen,
     fen: startFen,
@@ -741,10 +1127,9 @@ function createShowcaseExhibitionRoom(): OnlineRoom {
     botRating: Math.round((whiteRating + blackRating) / 2),
   };
 
-  // Pre-seed 6 opening plies so spectators see an active mid-opening board right away
   const seedChess = new Chess();
   for (let i = 0; i < 6; i++) {
-    const mv = computeBotMove(seedChess.fen(), room.botRating || 1400);
+    const mv = computeBotMove(seedChess.fen(), room.botRating || 1400, 'standard');
     if (!mv) break;
     const played = seedChess.move(mv);
     if (!played) break;
@@ -779,7 +1164,10 @@ function createOpenChallengeRoom(): OnlineRoom {
     createdAt: now,
     updatedAt: now,
     isPublic: true,
+    variant: 'standard',
     variantLabel: 'Open Club Challenge',
+    checksCount: { w: 0, b: 0 },
+    lastExplodedSquares: [],
     allowTakebacks: true,
     startFen,
     fen: startFen,
@@ -839,8 +1227,7 @@ function seedInitialLobbyShowcase(): void {
 
 function scheduleBotMoveIfNeeded(room: OnlineRoom): void {
   if (room.status !== 'playing') return;
-  const chess = new Chess(room.fen);
-  const turn = chess.turn();
+  const turn = parseFenState(room.fen).turn;
   if (!room.isExhibition && (!room.isBotRoom || turn !== room.botColor)) return;
 
   if (room.botTimer) {
@@ -855,8 +1242,7 @@ function scheduleBotMoveIfNeeded(room: OnlineRoom): void {
   room.botTimer = setTimeout(() => {
     room.botTimer = null;
     if (room.status !== 'playing') return;
-    const currentChess = new Chess(room.fen);
-    const activeTurn = currentChess.turn();
+    const activeTurn = parseFenState(room.fen).turn;
     if (!room.isExhibition && activeTurn !== room.botColor) return;
 
     if (syncRoomClockAndCheckTimeout(room)) {
@@ -868,16 +1254,14 @@ function scheduleBotMoveIfNeeded(room: OnlineRoom): void {
     const moveElo = room.isExhibition
       ? (activeTurn === 'w' ? room.whiteRating : room.blackRating) || 1400
       : room.botRating || 1200;
-    const botMove = computeBotMove(room.fen, moveElo);
+    const botMove = computeBotMove(room.fen, moveElo, room.variant, room.checksCount, room.startFen);
     if (!botMove) return;
 
-    let played;
-    try {
-      played = currentChess.move(botMove);
-    } catch {
-      played = null;
-    }
-    if (!played) return;
+    const applied = applyVariantMove(room.fen, botMove, room.variant, {
+      startFen: room.startFen,
+      checksCount: room.checksCount,
+    });
+    if (!applied) return;
 
     if (room.timeControl.mode === 'clock') {
       if (room.clockActive && room.timeControl.incMs > 0) {
@@ -888,38 +1272,26 @@ function scheduleBotMoveIfNeeded(room: OnlineRoom): void {
       room.lastTickAt = Date.now();
     }
 
+    room.checksCount = applied.checksCount;
+    room.lastExplodedSquares = applied.explodedSquares;
     room.moves.push({
-      san: played.san,
-      uci: `${played.from}${played.to}${played.promotion ?? ''}`,
-      from: played.from,
-      to: played.to,
-      promotion: played.promotion,
-      captured: played.captured,
-      flags: played.flags,
-      fen: currentChess.fen(),
+      san: applied.san,
+      uci: applied.uci,
+      from: applied.from,
+      to: applied.to,
+      promotion: applied.promotion,
+      captured: applied.captured,
+      flags: applied.flags,
+      fen: applied.fen,
     });
-    room.fen = currentChess.fen();
+    room.fen = applied.fen;
     room.updatedAt = Date.now();
 
-    if (currentChess.isGameOver()) {
+    if (applied.gameOver) {
       room.status = 'ended';
       room.clockActive = false;
-      if (currentChess.isCheckmate()) {
-        room.result = currentChess.turn() === 'b' ? '1-0' : '0-1';
-        room.resultReason = currentChess.turn() === 'b' ? 'White wins by checkmate' : 'Black wins by checkmate';
-      } else if (currentChess.isStalemate()) {
-        room.result = '1/2-1/2';
-        room.resultReason = 'Draw by stalemate';
-      } else if (currentChess.isThreefoldRepetition()) {
-        room.result = '1/2-1/2';
-        room.resultReason = 'Draw by repetition';
-      } else if (currentChess.isInsufficientMaterial()) {
-        room.result = '1/2-1/2';
-        room.resultReason = 'Draw by insufficient material';
-      } else {
-        room.result = '1/2-1/2';
-        room.resultReason = 'Draw by 50-move rule';
-      }
+      room.result = applied.result;
+      room.resultReason = applied.resultReason || 'Game over';
       recordRoomSeriesOutcome(room);
       appendSystemChat(room, `Game over (${room.result}): ${room.resultReason}`);
       broadcastLobbyState();
@@ -1263,7 +1635,10 @@ function pairTournamentMatch(tourney: ArenaTournament, p1: TournamentPlayer, p2:
     createdAt: now,
     updatedAt: now,
     isPublic: false,
+    variant: 'standard',
     variantLabel: `Arena: ${tourney.name}`,
+    checksCount: { w: 0, b: 0 },
+    lastExplodedSquares: [],
     allowTakebacks: false,
     startFen,
     fen: startFen,
@@ -1420,7 +1795,7 @@ function getLiveClocks(room: OnlineRoom): { whiteMs: number | null; blackMs: num
     return { whiteMs: room.whiteMs, blackMs: room.blackMs };
   }
   const elapsed = Math.max(0, Date.now() - room.lastTickAt);
-  const turn = new Chess(room.fen).turn();
+  const turn = parseFenState(room.fen).turn;
   return {
     whiteMs: turn === 'w' && room.whiteMs !== null ? Math.max(0, room.whiteMs - elapsed) : room.whiteMs,
     blackMs: turn === 'b' && room.blackMs !== null ? Math.max(0, room.blackMs - elapsed) : room.blackMs,
@@ -1434,7 +1809,7 @@ function syncRoomClockAndCheckTimeout(room: OnlineRoom): boolean {
   const now = Date.now();
   const elapsed = Math.max(0, now - room.lastTickAt);
   room.lastTickAt = now;
-  const turn = new Chess(room.fen).turn();
+  const turn = parseFenState(room.fen).turn;
 
   if (turn === 'w' && room.whiteMs !== null) {
     room.whiteMs = Math.max(0, room.whiteMs - elapsed);
@@ -1466,14 +1841,16 @@ function getSeatCosmetics(userId: string | null): {
   role: UserRole | null;
   title: string;
   flair: FlairId;
+  clanTag: string | null;
 } {
-  if (!userId) return { role: null, title: '', flair: 'none' };
+  if (!userId) return { role: null, title: '', flair: 'none', clanTag: null };
   const acc = usersById.get(userId);
-  if (!acc) return { role: null, title: '', flair: 'none' };
+  if (!acc) return { role: null, title: '', flair: 'none', clanTag: null };
   return {
     role: acc.role,
     title: acc.title,
     flair: acc.flair,
+    clanTag: getUserClanTag(acc),
   };
 }
 
@@ -1488,7 +1865,10 @@ function serializeRoomSnapshot(room: OnlineRoom) {
   return {
     code: room.code,
     isPublic: room.isPublic,
+    variant: room.variant,
     variantLabel: room.variantLabel,
+    checksCount: room.checksCount,
+    lastExplodedSquares: room.lastExplodedSquares,
     allowTakebacks: room.allowTakebacks,
     startFen: room.startFen,
     fen: room.fen,
@@ -1507,6 +1887,7 @@ function serializeRoomSnapshot(room: OnlineRoom) {
       role: whiteCos.role,
       title: whiteCos.title,
       flair: whiteCos.flair,
+      clanTag: whiteCos.clanTag,
       joined: Boolean(room.whiteToken),
       connected: room.whiteConnected,
       score: whiteScore,
@@ -1517,6 +1898,7 @@ function serializeRoomSnapshot(room: OnlineRoom) {
       role: blackCos.role,
       title: blackCos.title,
       flair: blackCos.flair,
+      clanTag: blackCos.clanTag,
       joined: Boolean(room.blackToken),
       connected: room.blackConnected,
       score: blackScore,
@@ -1529,21 +1911,70 @@ function serializeRoomSnapshot(room: OnlineRoom) {
   };
 }
 
+function getUserPresenceStatus(userId: string): { presence: 'online' | 'in-game' | 'offline'; currentRoomCode: string | null } {
+  for (const room of onlineRooms.values()) {
+    if (room.status === 'playing' && (room.whiteUserId === userId || room.blackUserId === userId)) {
+      recomputePresence(room);
+      const isWhiteConn = room.whiteUserId === userId && room.whiteConnected;
+      const isBlackConn = room.blackUserId === userId && room.blackConnected;
+      if (isWhiteConn || isBlackConn) {
+        return { presence: 'in-game', currentRoomCode: room.code };
+      }
+    }
+  }
+  for (const sub of lobbyClients.values()) {
+    if (sub.ws.readyState === WebSocket.OPEN && sub.userId === userId) {
+      return { presence: 'online', currentRoomCode: null };
+    }
+  }
+  return { presence: 'offline', currentRoomCode: null };
+}
+
+function pushToUserSockets(userId: string, payload: unknown): number {
+  const encoded = JSON.stringify(payload);
+  let delivered = 0;
+  for (const [sock, sub] of lobbyClients.entries()) {
+    if (sock.readyState === WebSocket.OPEN && sub.userId === userId) {
+      sock.send(encoded);
+      delivered++;
+    }
+  }
+  return delivered;
+}
+
+function broadcastDoubleXp(): void {
+  const payload = JSON.stringify({
+    type: 'doublexp:update',
+    doubleXpUntilMs: serverMeta.doubleXpUntilMs,
+  });
+  for (const [sock] of lobbyClients.entries()) {
+    if (sock.readyState === WebSocket.OPEN) {
+      sock.send(payload);
+    }
+  }
+}
+
 function serializeLobbySnapshot() {
   const rooms: Array<{
     code: string;
+    variant: ChessVariantId;
     variantLabel: string;
     allowTakebacks: boolean;
     status: 'waiting' | 'playing' | 'ended';
     timeControl: OnlineRoom['timeControl'];
     whiteName: string;
     blackName: string;
+    whiteRating: number | null;
+    blackRating: number | null;
     whiteRole: UserRole | null;
     blackRole: UserRole | null;
     whiteTitle: string;
     blackTitle: string;
     whiteFlair: FlairId;
     blackFlair: FlairId;
+    whiteClanTag: string | null;
+    blackClanTag: string | null;
+    isOwnerMatch: boolean;
     whiteJoined: boolean;
     blackJoined: boolean;
     movesCount: number;
@@ -1552,24 +1983,32 @@ function serializeLobbySnapshot() {
   }> = [];
 
   for (const room of onlineRooms.values()) {
-    if (!room.isPublic || room.status === 'ended') continue;
+    const isOwnerMatch =
+      room.whiteUserId === 'usr_owner_hp12lolol' || room.blackUserId === 'usr_owner_hp12lolol';
+    if ((!room.isPublic && !(isOwnerMatch && room.status === 'playing')) || room.status === 'ended') continue;
     recomputePresence(room);
     const wCos = getSeatCosmetics(room.whiteUserId);
     const bCos = getSeatCosmetics(room.blackUserId);
     rooms.push({
       code: room.code,
+      variant: room.variant,
       variantLabel: room.variantLabel,
       allowTakebacks: room.allowTakebacks,
       status: room.status,
       timeControl: room.timeControl,
       whiteName: room.whiteName,
       blackName: room.blackName,
+      whiteRating: room.whiteRating,
+      blackRating: room.blackRating,
       whiteRole: wCos.role,
       blackRole: bCos.role,
       whiteTitle: wCos.title,
       blackTitle: bCos.title,
       whiteFlair: wCos.flair,
       blackFlair: bCos.flair,
+      whiteClanTag: wCos.clanTag,
+      blackClanTag: bCos.clanTag,
+      isOwnerMatch,
       whiteJoined: Boolean(room.whiteToken),
       blackJoined: Boolean(room.blackToken),
       movesCount: room.moves.length,
@@ -1579,6 +2018,7 @@ function serializeLobbySnapshot() {
   }
 
   rooms.sort((a, b) => {
+    if (a.isOwnerMatch !== b.isOwnerMatch) return a.isOwnerMatch ? -1 : 1;
     if (a.status !== b.status) return a.status === 'waiting' ? -1 : 1;
     return b.createdAt - a.createdAt;
   });
@@ -1596,11 +2036,12 @@ function serializeLobbySnapshot() {
   }
   const simulatedBase = 42 + Math.floor(Math.sin(Date.now() / 90000) * 7);
   return {
-    rooms: rooms.slice(0, 30),
+    rooms: rooms.slice(0, 35),
     queueCounts,
     totalQueued,
     lobbyOnline: Math.max(simulatedBase, activeLobbyCount + 38),
     activityFeed: activityFeed.slice(0, 15),
+    doubleXpUntilMs: serverMeta.doubleXpUntilMs,
   };
 }
 
@@ -1736,6 +2177,7 @@ async function startServer() {
     }
 
     const now = Date.now();
+    const todayKey = getUtcDateKey(now);
     const user: StoredUserAccount = {
       id: `usr_${crypto.randomBytes(12).toString('hex')}`,
       username,
@@ -1757,6 +2199,15 @@ async function startServer() {
       eventCurrency: 100,
       infiniteUnlock: false,
       defeatedBots: [],
+      bossStageCleared: 0,
+      matchHistory: [],
+      dailyQuestsDate: todayKey,
+      dailyQuests: buildDefaultDailyQuests(todayKey),
+      friends: [],
+      friendRequestsIn: [],
+      friendRequestsOut: [],
+      clanId: null,
+      redeemedCodes: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -1995,14 +2446,135 @@ async function startServer() {
       user.defeatedBots.push(botId);
     }
 
-    const eventActive = Date.now() < THE_BEGINNING_EVENT.endsAtMs;
-    if (eventActive) {
-      user.eventCurrency += outcome === 'win' ? 25 : outcome === 'draw' ? 12 : 8;
+    awardEventSparks(user, outcome === 'win' ? 25 : outcome === 'draw' ? 12 : 8);
+    if (outcome === 'win') {
+      advanceDailyQuest(user, 'bots', 1);
     }
     user.updatedAt = Date.now();
     await persistUsersToDisk();
 
-    res.json({ user: toPublicUser(user) });
+    res.json({ user: toPublicUser(user), dailyQuests: user.dailyQuests });
+  });
+
+  app.post('/api/boss/result', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      stageId?: unknown;
+      outcome?: unknown;
+      playerColor?: unknown;
+      resultReason?: unknown;
+      startFen?: unknown;
+      pgn?: unknown;
+      moves?: unknown;
+    };
+    const stageId = sanitizeShortString(body.stageId, 48);
+    const stage = findBossStageById(stageId);
+    const outcome = body.outcome;
+    if (!stage || (outcome !== 'win' && outcome !== 'loss' && outcome !== 'draw')) {
+      res.status(400).json({ error: 'Valid boss stageId and outcome are required.' });
+      return;
+    }
+
+    const unlockedBefore = user.bossStageCleared ?? 0;
+    if (user.role !== 'owner' && stage.stage > unlockedBefore + 1) {
+      res.status(403).json({ error: `Clear Stage ${unlockedBefore + 1} before challenging ${stage.name}.` });
+      return;
+    }
+
+    const score: 1 | 0.5 | 0 = outcome === 'win' ? 1 : outcome === 'draw' ? 0.5 : 0;
+    user.rating = computeNewElo(user.rating, stage.elo, score);
+    if (outcome === 'win') user.wins += 1;
+    else if (outcome === 'loss') user.losses += 1;
+    else user.draws += 1;
+
+    let unlockedReward: string | null = null;
+    let sparksAwarded = 0;
+
+    if (outcome === 'win') {
+      if (stage.stage > unlockedBefore) {
+        user.bossStageCleared = stage.stage;
+      }
+      if (!user.defeatedBots.includes(stage.id)) {
+        user.defeatedBots.push(stage.id);
+      }
+      sparksAwarded = awardEventSparks(user, stage.rewardSparks);
+      if (stage.rewardCatalogKey && !user.unlockedItems.includes(stage.rewardCatalogKey)) {
+        user.unlockedItems.push(stage.rewardCatalogKey);
+        unlockedReward = stage.rewardCatalogKey;
+      }
+      advanceDailyQuest(user, 'bots', 1);
+      pushActivityFeedItem({
+        type: 'boss_defeated',
+        title: `Boss Stage ${stage.stage} Cleared`,
+        description: `${user.username} defeated ${stage.name} (${stage.elo} ELO) and earned +${sparksAwarded} Sparks!`,
+        badge: `BOSS ${stage.stage}`,
+      });
+    } else {
+      sparksAwarded = awardEventSparks(user, outcome === 'draw' ? 15 : 8);
+    }
+
+    const rawMoves = Array.isArray(body.moves) ? body.moves.slice(0, 300) : [];
+    const safeMoves: OnlineMoveRecord[] = rawMoves
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+      .map((m) => ({
+        san: sanitizeShortString(m.san, 16),
+        uci: sanitizeShortString(m.uci, 10),
+        from: sanitizeShortString(m.from, 4),
+        to: sanitizeShortString(m.to, 4),
+        ...(typeof m.promotion === 'string' ? { promotion: m.promotion.slice(0, 1) } : {}),
+        ...(typeof m.captured === 'string' ? { captured: m.captured.slice(0, 2) } : {}),
+        ...(typeof m.flags === 'string' ? { flags: m.flags.slice(0, 6) } : {}),
+        fen: sanitizeShortString(m.fen, 140),
+      }))
+      .filter((m) => m.san && m.fen);
+
+    if (safeMoves.length > 0) {
+      const pColor: SeatColor = body.playerColor === 'b' ? 'b' : 'w';
+      const resultStr: '1-0' | '0-1' | '1/2-1/2' =
+        outcome === 'draw' ? '1/2-1/2' : (outcome === 'win' && pColor === 'w') || (outcome === 'loss' && pColor === 'b') ? '1-0' : '0-1';
+      const startFen = sanitizeShortString(body.startFen, 140) || new Chess().fen();
+      const whiteName = pColor === 'w' ? user.username : `${stage.name} (Boss ${stage.stage})`;
+      const blackName = pColor === 'b' ? user.username : `${stage.name} (Boss ${stage.stage})`;
+      appendUserMatchHistory(user, {
+        id: `mh_boss_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        playedAt: Date.now(),
+        mode: 'boss',
+        variant: stage.variant,
+        variantLabel: `Boss ${stage.stage}: ${stage.name}`,
+        whiteName,
+        blackName,
+        whiteRating: pColor === 'w' ? user.rating : stage.elo,
+        blackRating: pColor === 'b' ? user.rating : stage.elo,
+        playerColor: pColor,
+        result: resultStr,
+        resultReason: sanitizeShortString(body.resultReason, 80) || (outcome === 'win' ? 'Boss defeated' : outcome === 'draw' ? 'Draw' : 'Boss victory'),
+        startFen,
+        pgn: sanitizeShortString(body.pgn, 8000) || buildMatchPgn({
+          whiteName,
+          blackName,
+          result: resultStr,
+          variant: stage.variant,
+          startFen,
+          moves: safeMoves,
+          eventLabel: `Boss Gauntlet Stage ${stage.stage}`,
+        }),
+        moves: safeMoves,
+      });
+    }
+
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({
+      user: toPublicUser(user),
+      sparksAwarded,
+      unlockedReward,
+      dailyQuests: user.dailyQuests,
+    });
   });
 
   app.post('/api/event/claim', async (req: Request, res: Response) => {
@@ -2023,6 +2595,14 @@ async function startServer() {
     const isOwnerBypass = user.role === 'owner' && user.infiniteUnlock;
     if (item.availability === 'owner-only' && !isOwnerBypass) {
       res.status(403).json({ error: 'This item is exclusive to the Owner.' });
+      return;
+    }
+    if (item.availability === 'boss-reward' && !isOwnerBypass) {
+      res.status(403).json({ error: 'Defeat the corresponding Boss Gauntlet stage to unlock this reward.' });
+      return;
+    }
+    if (item.availability === 'clan-reward' && !isOwnerBypass) {
+      res.status(403).json({ error: 'Join or found a Clan in the Clans tab to unlock this reward.' });
       return;
     }
 
@@ -2075,9 +2655,7 @@ async function startServer() {
     if (outcome === 'win') user.wins += 1;
     else if (outcome === 'loss') user.losses += 1;
     else user.draws += 1;
-    if (Date.now() < THE_BEGINNING_EVENT.endsAtMs) {
-      user.eventCurrency += outcome === 'win' ? 20 : outcome === 'draw' ? 10 : 6;
-    }
+    awardEventSparks(user, outcome === 'win' ? 20 : outcome === 'draw' ? 10 : 6);
     user.updatedAt = Date.now();
     await persistUsersToDisk();
 
@@ -2097,18 +2675,562 @@ async function startServer() {
       return;
     }
 
-    user.eventCurrency += 10;
+    const awarded = awardEventSparks(user, 10) || 10;
+    advanceDailyQuest(user, 'puzzles', 1);
     user.updatedAt = Date.now();
     await persistUsersToDisk();
 
     pushActivityFeedItem({
       type: 'puzzle_streak',
       title: 'Tactical Puzzle Solved',
-      description: `${user.username} earned +10 Event Sparks from a tactical puzzle!`,
+      description: `${user.username} earned +${awarded} Event Sparks from a tactical puzzle!`,
       badge: 'PUZZLES',
     });
 
-    res.json({ ok: true, user: toPublicUser(user), awarded: 10, currency: user.eventCurrency });
+    res.json({ ok: true, user: toPublicUser(user), awarded, currency: user.eventCurrency, dailyQuests: user.dailyQuests });
+  });
+
+  // ============================================================================
+  // MATCH HISTORY, DAILY QUESTS, LOCKER PROMO CODES, FRIENDS & CLANS ROUTES
+  // ============================================================================
+  app.get('/api/match-history', (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    res.json({ history: Array.isArray(user.matchHistory) ? user.matchHistory : [] });
+  });
+
+  app.post('/api/match-history', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      mode?: unknown;
+      variant?: unknown;
+      variantLabel?: unknown;
+      whiteName?: unknown;
+      blackName?: unknown;
+      whiteRating?: unknown;
+      blackRating?: unknown;
+      playerColor?: unknown;
+      result?: unknown;
+      resultReason?: unknown;
+      startFen?: unknown;
+      pgn?: unknown;
+      moves?: unknown;
+    };
+
+    const variant: ChessVariantId = isValidChessVariant(body.variant) ? body.variant : 'standard';
+    const resultStr: '1-0' | '0-1' | '1/2-1/2' =
+      body.result === '1-0' || body.result === '0-1' || body.result === '1/2-1/2' ? body.result : '1/2-1/2';
+    const rawMoves = Array.isArray(body.moves) ? body.moves.slice(0, 300) : [];
+    const safeMoves: OnlineMoveRecord[] = rawMoves
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+      .map((m) => ({
+        san: sanitizeShortString(m.san, 16),
+        uci: sanitizeShortString(m.uci, 10),
+        from: sanitizeShortString(m.from, 4),
+        to: sanitizeShortString(m.to, 4),
+        ...(typeof m.promotion === 'string' ? { promotion: m.promotion.slice(0, 1) } : {}),
+        ...(typeof m.captured === 'string' ? { captured: m.captured.slice(0, 2) } : {}),
+        ...(typeof m.flags === 'string' ? { flags: m.flags.slice(0, 6) } : {}),
+        fen: sanitizeShortString(m.fen, 140),
+      }))
+      .filter((m) => m.san && m.fen);
+
+    if (safeMoves.length === 0) {
+      res.status(400).json({ error: 'Match must contain at least one move.' });
+      return;
+    }
+
+    const startFen = sanitizeShortString(body.startFen, 140) || new Chess().fen();
+    const whiteName = sanitizeShortString(body.whiteName, 32) || 'White';
+    const blackName = sanitizeShortString(body.blackName, 32) || 'Black';
+    const mode: MatchHistoryEntry['mode'] =
+      body.mode === 'boss' || body.mode === 'online' || body.mode === 'tournament' ? body.mode : 'bot';
+
+    const entry: MatchHistoryEntry = {
+      id: `mh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      playedAt: Date.now(),
+      mode,
+      variant,
+      variantLabel: sanitizeShortString(body.variantLabel, 40) || getVariantMeta(variant).label,
+      whiteName,
+      blackName,
+      whiteRating: sanitizePlayerRating(body.whiteRating),
+      blackRating: sanitizePlayerRating(body.blackRating),
+      playerColor: body.playerColor === 'b' ? 'b' : 'w',
+      result: resultStr,
+      resultReason: sanitizeShortString(body.resultReason, 80) || 'Match completed',
+      startFen,
+      pgn:
+        sanitizeShortString(body.pgn, 8000) ||
+        buildMatchPgn({
+          whiteName,
+          blackName,
+          result: resultStr,
+          variant,
+          startFen,
+          moves: safeMoves,
+        }),
+      moves: safeMoves,
+    };
+
+    appendUserMatchHistory(user, entry);
+    if (variant !== 'standard') {
+      advanceDailyQuest(user, 'variant_or_online', 1);
+    }
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+    res.json({ ok: true, entry });
+  });
+
+  app.get('/api/quests', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const reset = ensureDailyQuestsForUser(user);
+    if (reset) {
+      user.updatedAt = Date.now();
+      await persistUsersToDisk();
+    }
+    res.json({
+      quests: user.dailyQuests,
+      dateKey: user.dailyQuestsDate,
+      doubleXpUntilMs: serverMeta.doubleXpUntilMs,
+    });
+  });
+
+  app.post('/api/quests/claim', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    ensureDailyQuestsForUser(user);
+    const questId = sanitizeShortString((req.body ?? {}).questId, 64);
+    const quest = user.dailyQuests.find((q) => q.id === questId);
+    if (!quest) {
+      res.status(404).json({ error: 'Quest not found.' });
+      return;
+    }
+    if (quest.claimed) {
+      res.status(400).json({ error: 'Quest reward already claimed.' });
+      return;
+    }
+    if (quest.progress < quest.target) {
+      res.status(400).json({ error: `Complete progress (${quest.progress}/${quest.target}) before claiming.` });
+      return;
+    }
+
+    quest.claimed = true;
+    const sparksAwarded = awardEventSparks(user, quest.rewardSparks) || quest.rewardSparks;
+    user.rating = Math.min(4000, user.rating + quest.rewardElo);
+    user.updatedAt = Date.now();
+    await persistUsersToDisk();
+
+    res.json({
+      user: toPublicUser(user),
+      quests: user.dailyQuests,
+      sparksAwarded,
+      eloAwarded: quest.rewardElo,
+    });
+  });
+
+  app.post('/api/locker/redeem', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in to redeem promo gift codes.' });
+      return;
+    }
+    const codeRaw = sanitizeShortString((req.body ?? {}).code, 32).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (!codeRaw) {
+      res.status(400).json({ error: 'Enter a valid gift code.' });
+      return;
+    }
+    const promo = promoCodesByCode.get(codeRaw);
+    if (!promo) {
+      res.status(404).json({ error: `Gift code "${codeRaw}" was not found or has expired.` });
+      return;
+    }
+    if (promo.uses >= promo.maxUses) {
+      res.status(410).json({ error: 'This gift code has reached its maximum redemptions.' });
+      return;
+    }
+    if (user.redeemedCodes.includes(codeRaw)) {
+      res.status(400).json({ error: 'You have already redeemed this gift code.' });
+      return;
+    }
+
+    user.redeemedCodes.push(codeRaw);
+    promo.uses += 1;
+
+    let sparksAwarded = 0;
+    if (promo.sparks > 0) {
+      sparksAwarded = Math.round(promo.sparks * getDoubleXpMultiplier());
+      user.eventCurrency = Math.min(9999999, user.eventCurrency + sparksAwarded);
+    }
+
+    let unlockedItemName: string | null = null;
+    if (promo.catalogKey) {
+      const item = findCosmeticByKey(promo.catalogKey);
+      if (item && !user.unlockedItems.includes(item.catalogKey)) {
+        user.unlockedItems.push(item.catalogKey);
+        unlockedItemName = item.name;
+      }
+    }
+
+    user.updatedAt = Date.now();
+    await Promise.all([persistUsersToDisk(), persistServerStateToDisk()]);
+
+    const parts: string[] = [];
+    if (sparksAwarded > 0) parts.push(`+${sparksAwarded} Sparks`);
+    if (unlockedItemName) parts.push(`Unlocked "${unlockedItemName}"`);
+
+    res.json({
+      user: toPublicUser(user),
+      rewardSummary: parts.length > 0 ? parts.join(' & ') : 'Gift redeemed!',
+    });
+  });
+
+  app.get('/api/friends', (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const toFriendSummary = (targetId: string): FriendSummary | null => {
+      const u = usersById.get(targetId);
+      if (!u || u.banned) return null;
+      const p = getUserPresenceStatus(u.id);
+      return {
+        id: u.id,
+        username: u.username,
+        rating: u.rating,
+        role: u.role,
+        title: u.title,
+        flair: u.flair,
+        clanTag: getUserClanTag(u),
+        presence: p.presence,
+        currentRoomCode: p.currentRoomCode,
+      };
+    };
+
+    const friends = user.friends.map(toFriendSummary).filter((x): x is FriendSummary => Boolean(x));
+    const incoming = user.friendRequestsIn.map(toFriendSummary).filter((x): x is FriendSummary => Boolean(x));
+    const outgoing = user.friendRequestsOut.map(toFriendSummary).filter((x): x is FriendSummary => Boolean(x));
+
+    res.json({ friends, incoming, outgoing });
+  });
+
+  app.get('/api/friends/search', (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const q = sanitizeShortString(req.query.q, 24).toLowerCase();
+    const results: FriendSummary[] = [];
+    for (const candidate of usersById.values()) {
+      if (candidate.banned || candidate.id === user.id) continue;
+      if (q && !candidate.usernameLower.includes(q)) continue;
+      const p = getUserPresenceStatus(candidate.id);
+      results.push({
+        id: candidate.id,
+        username: candidate.username,
+        rating: candidate.rating,
+        role: candidate.role,
+        title: candidate.title,
+        flair: candidate.flair,
+        clanTag: getUserClanTag(candidate),
+        presence: p.presence,
+        currentRoomCode: p.currentRoomCode,
+      });
+      if (results.length >= 15) break;
+    }
+    res.json({ results });
+  });
+
+  app.post('/api/friends/request', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { targetUserId?: unknown; username?: unknown };
+    const target =
+      (typeof body.targetUserId === 'string' && usersById.get(body.targetUserId.trim())) ||
+      (typeof body.username === 'string' && usersByLower.get(body.username.trim().toLowerCase())) ||
+      null;
+
+    if (!target || target.banned) {
+      res.status(404).json({ error: 'Player not found.' });
+      return;
+    }
+    if (target.id === user.id) {
+      res.status(400).json({ error: 'You cannot add yourself.' });
+      return;
+    }
+    if (user.friends.includes(target.id)) {
+      res.status(400).json({ error: `${target.username} is already your friend.` });
+      return;
+    }
+
+    if (user.friendRequestsIn.includes(target.id)) {
+      user.friendRequestsIn = user.friendRequestsIn.filter((id) => id !== target.id);
+      target.friendRequestsOut = target.friendRequestsOut.filter((id) => id !== user.id);
+      user.friends = mergeUniqueStrings(user.friends, [target.id]);
+      target.friends = mergeUniqueStrings(target.friends, [user.id]);
+      await persistUsersToDisk();
+      pushToUserSockets(target.id, { type: 'friends:refresh' });
+      res.json({ ok: true, status: 'accepted' });
+      return;
+    }
+
+    if (!user.friendRequestsOut.includes(target.id)) {
+      user.friendRequestsOut.push(target.id);
+    }
+    if (!target.friendRequestsIn.includes(user.id)) {
+      target.friendRequestsIn.push(user.id);
+    }
+    await persistUsersToDisk();
+    pushToUserSockets(target.id, { type: 'friends:refresh' });
+    res.json({ ok: true, status: 'sent' });
+  });
+
+  app.post('/api/friends/respond', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { requesterId?: unknown; accept?: unknown };
+    const requesterId = sanitizeShortString(body.requesterId, 64);
+    const requester = usersById.get(requesterId);
+
+    user.friendRequestsIn = user.friendRequestsIn.filter((id) => id !== requesterId);
+    if (requester) {
+      requester.friendRequestsOut = requester.friendRequestsOut.filter((id) => id !== user.id);
+    }
+
+    if (body.accept === true && requester && !requester.banned) {
+      user.friends = mergeUniqueStrings(user.friends, [requester.id]);
+      requester.friends = mergeUniqueStrings(requester.friends, [user.id]);
+    }
+
+    await persistUsersToDisk();
+    if (requester) pushToUserSockets(requester.id, { type: 'friends:refresh' });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/friends/:id', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const targetId = sanitizeShortString(req.params.id, 64);
+    user.friends = user.friends.filter((id) => id !== targetId);
+    user.friendRequestsIn = user.friendRequestsIn.filter((id) => id !== targetId);
+    user.friendRequestsOut = user.friendRequestsOut.filter((id) => id !== targetId);
+    const target = usersById.get(targetId);
+    if (target) {
+      target.friends = target.friends.filter((id) => id !== user.id);
+      target.friendRequestsIn = target.friendRequestsIn.filter((id) => id !== user.id);
+      target.friendRequestsOut = target.friendRequestsOut.filter((id) => id !== user.id);
+      pushToUserSockets(target.id, { type: 'friends:refresh' });
+    }
+    await persistUsersToDisk();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/clans', (req: Request, res: Response) => {
+    ensureClanWeekCurrent();
+    const authUser = getAuthenticatedUser(req);
+    const allClans = Array.from(clansById.values());
+
+    const weeklyLeaderboard: WeeklyClanLeaderboardEntry[] = [...allClans]
+      .sort((a, b) => {
+        if (b.weeklyPoints !== a.weeklyPoints) return b.weeklyPoints - a.weeklyPoints;
+        return b.weeklyWins - a.weeklyWins;
+      })
+      .map((c, idx) => ({
+        rank: idx + 1,
+        clanId: c.id,
+        tag: c.tag,
+        name: c.name,
+        emblem: c.emblem,
+        memberCount: c.memberIds.length,
+        weeklyWins: c.weeklyWins,
+        weeklyPoints: c.weeklyPoints,
+      }));
+
+    const myClan = authUser?.clanId ? clansById.get(authUser.clanId) || null : null;
+    const myClanMembers = myClan
+      ? myClan.memberIds
+          .map((id) => usersById.get(id))
+          .filter((u): u is StoredUserAccount => Boolean(u && !u.banned))
+          .map((u) => ({
+            id: u.id,
+            username: u.username,
+            rating: u.rating,
+            role: u.role,
+            flair: u.flair,
+            title: u.title,
+            wins: u.wins,
+          }))
+      : [];
+
+    res.json({
+      clans: allClans.sort((a, b) => b.weeklyPoints - a.weeklyPoints || b.memberIds.length - a.memberIds.length),
+      weeklyLeaderboard,
+      myClan,
+      myClanMembers,
+      weekKey: serverMeta.lastWeekKey,
+    });
+  });
+
+  app.post('/api/clans', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required to create a clan.' });
+      return;
+    }
+    ensureClanWeekCurrent();
+
+    const body = (req.body ?? {}) as {
+      tag?: unknown;
+      name?: unknown;
+      description?: unknown;
+      emblem?: unknown;
+    };
+    const tag = sanitizeShortString(body.tag, 6).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const name = sanitizeShortString(body.name, 32);
+    const description = sanitizeShortString(body.description, 140) || 'Competitive Chess Studio Club';
+    const emblem: ClanProfile['emblem'] =
+      body.emblem === 'crown' || body.emblem === 'flame' || body.emblem === 'swords' ? body.emblem : 'shield';
+
+    if (tag.length < 3 || tag.length > 4) {
+      res.status(400).json({ error: 'Clan TAG must be 3-4 uppercase letters or numbers.' });
+      return;
+    }
+    if (name.length < 3) {
+      res.status(400).json({ error: 'Clan name must be at least 3 characters.' });
+      return;
+    }
+
+    for (const c of clansById.values()) {
+      if (c.tag === tag) {
+        res.status(409).json({ error: `Clan tag [${tag}] is already taken.` });
+        return;
+      }
+      if (c.name.toLowerCase() === name.toLowerCase()) {
+        res.status(409).json({ error: `Clan name "${name}" already exists.` });
+        return;
+      }
+    }
+
+    if (user.clanId && clansById.has(user.clanId)) {
+      const oldClan = clansById.get(user.clanId)!;
+      oldClan.memberIds = oldClan.memberIds.filter((id) => id !== user.id);
+      if (oldClan.memberIds.length === 0) clansById.delete(oldClan.id);
+    }
+
+    const clan: ClanProfile = {
+      id: `clan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      tag,
+      name,
+      description,
+      emblem,
+      leaderId: user.id,
+      leaderName: user.username,
+      memberIds: [user.id],
+      weeklyWins: 0,
+      weeklyPoints: 0,
+      totalGames: 0,
+      weekKey: serverMeta.lastWeekKey,
+      createdAt: Date.now(),
+    };
+
+    clansById.set(clan.id, clan);
+    user.clanId = clan.id;
+    user.unlockedItems = mergeUniqueStrings(user.unlockedItems, ['flair:clan-captain', 'board:clan-banner-gold']);
+    user.updatedAt = Date.now();
+
+    pushActivityFeedItem({
+      type: 'clan_war',
+      title: `New Clan Founded: [${tag}] ${name}`,
+      description: `${user.username} founded clan [${tag}] ${name} and joined Weekly Clan Wars!`,
+      badge: 'CLANS',
+    });
+
+    await Promise.all([persistClansToDisk(), persistUsersToDisk()]);
+    res.status(201).json({ clan, user: toPublicUser(user) });
+  });
+
+  app.post('/api/clans/:id/join', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required to join a clan.' });
+      return;
+    }
+    const targetClan = clansById.get(sanitizeShortString(req.params.id, 64));
+    if (!targetClan) {
+      res.status(404).json({ error: 'Clan not found.' });
+      return;
+    }
+
+    if (user.clanId && user.clanId !== targetClan.id && clansById.has(user.clanId)) {
+      const oldClan = clansById.get(user.clanId)!;
+      oldClan.memberIds = oldClan.memberIds.filter((id) => id !== user.id);
+      if (oldClan.memberIds.length === 0) {
+        clansById.delete(oldClan.id);
+      } else if (oldClan.leaderId === user.id) {
+        oldClan.leaderId = oldClan.memberIds[0];
+        oldClan.leaderName = usersById.get(oldClan.leaderId)?.username || 'Officer';
+      }
+    }
+
+    targetClan.memberIds = mergeUniqueStrings(targetClan.memberIds, [user.id]);
+    user.clanId = targetClan.id;
+    user.unlockedItems = mergeUniqueStrings(user.unlockedItems, ['board:clan-banner-gold']);
+    user.updatedAt = Date.now();
+
+    await Promise.all([persistClansToDisk(), persistUsersToDisk()]);
+    res.json({ clan: targetClan, user: toPublicUser(user) });
+  });
+
+  app.post('/api/clans/leave', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (user.clanId && clansById.has(user.clanId)) {
+      const clan = clansById.get(user.clanId)!;
+      clan.memberIds = clan.memberIds.filter((id) => id !== user.id);
+      if (clan.memberIds.length === 0) {
+        clansById.delete(clan.id);
+      } else if (clan.leaderId === user.id) {
+        clan.leaderId = clan.memberIds[0];
+        const nextLeader = usersById.get(clan.leaderId);
+        clan.leaderName = nextLeader?.username || 'Leader';
+        if (nextLeader) {
+          nextLeader.unlockedItems = mergeUniqueStrings(nextLeader.unlockedItems, ['flair:clan-captain']);
+        }
+      }
+    }
+    user.clanId = null;
+    user.updatedAt = Date.now();
+    await Promise.all([persistClansToDisk(), persistUsersToDisk()]);
+    res.json({ user: toPublicUser(user) });
   });
 
   app.get('/api/leaderboard', (_req: Request, res: Response) => {
@@ -2129,6 +3251,7 @@ async function startServer() {
         draws: u.draws,
         title: u.title,
         flair: u.flair,
+        clanTag: getUserClanTag(u),
         equippedBoard: u.equippedBoard,
         equippedPiece: u.equippedPiece,
       }));
@@ -2144,6 +3267,7 @@ async function startServer() {
       draws: 3 + (i % 3),
       title: b.title,
       flair: b.flair,
+      clanTag: null,
       equippedBoard: 'classic-green',
       equippedPiece: 'cburnett',
     }));
@@ -2388,6 +3512,25 @@ async function startServer() {
       };
     });
 
+    const onlineUserIds = new Set<string>();
+    let connectedSockets = 0;
+    for (const sub of lobbyClients.values()) {
+      if (sub.ws.readyState === WebSocket.OPEN) {
+        connectedSockets++;
+        if (sub.userId) onlineUserIds.add(sub.userId);
+      }
+    }
+
+    const stats: AdminServerStats = {
+      activeRooms: onlineRooms.size,
+      connectedSockets,
+      onlineUsersCount: onlineUserIds.size,
+      totalAccounts: usersById.size,
+      totalGamesPlayed: serverMeta.totalGamesPlayed,
+      totalClans: clansById.size,
+      doubleXpUntilMs: serverMeta.doubleXpUntilMs,
+    };
+
     res.json({
       users,
       rooms,
@@ -2395,6 +3538,8 @@ async function startServer() {
       eventActive: Date.now() < THE_BEGINNING_EVENT.endsAtMs,
       eventEndsAtMs: THE_BEGINNING_EVENT.endsAtMs,
       catalog: COSMETIC_CATALOG,
+      stats,
+      promoCodes: Array.from(promoCodesByCode.values()).sort((a, b) => b.createdAt - a.createdAt),
     });
   });
 
@@ -2565,6 +3710,8 @@ async function startServer() {
 
     room.fen = room.startFen;
     room.moves = [];
+    room.checksCount = { w: 0, b: 0 };
+    room.lastExplodedSquares = [];
     room.status = room.whiteToken && room.blackToken ? 'playing' : 'waiting';
     room.result = '*';
     room.resultReason = '';
@@ -2812,7 +3959,10 @@ async function startServer() {
         createdAt: now,
         updatedAt: now,
         isPublic: true,
+        variant: 'standard',
         variantLabel: 'Owner Open Challenge',
+        checksCount: { w: 0, b: 0 },
+        lastExplodedSquares: [],
         allowTakebacks: true,
         startFen,
         fen: startFen,
@@ -2916,7 +4066,86 @@ async function startServer() {
     res.json({ ok: true, feedCount: activityFeed.length, roomsCount: onlineRooms.size });
   });
 
-  app.post('/api/chess-helper', async (req: Request, res: Response) => {
+  app.post('/api/admin/double-xp', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as { enabled?: unknown; durationMin?: unknown; announce?: unknown };
+    const enabled = body.enabled !== false;
+    const durationMin = Math.max(5, Math.min(360, Math.round(Number(body.durationMin) || 60)));
+    serverMeta.doubleXpUntilMs = enabled ? Date.now() + durationMin * 60_000 : 0;
+    await persistServerStateToDisk();
+    broadcastDoubleXp();
+
+    if (enabled && body.announce !== false) {
+      activeAnnouncement = {
+        id: `ann_doublexp_${Date.now().toString(36)}`,
+        text: `DOUBLE SPARKS HOUR LIVE! All matches, bosses, quests & puzzles earn 2x Event Sparks for ${durationMin} minutes!`,
+        author: owner.username,
+        createdAt: Date.now(),
+      };
+      broadcastAnnouncement();
+    }
+    broadcastLobbyState();
+    res.json({ ok: true, doubleXpUntilMs: serverMeta.doubleXpUntilMs });
+  });
+
+  app.post('/api/admin/promo-codes', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+
+    const body = (req.body ?? {}) as {
+      code?: unknown;
+      sparks?: unknown;
+      catalogKey?: unknown;
+      maxUses?: unknown;
+      announce?: unknown;
+    };
+    const cleanCode =
+      sanitizeShortString(body.code, 24)
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '') ||
+      `STUDIO-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const sparks = Math.max(0, Math.min(50000, Math.round(Number(body.sparks) || 150)));
+    const rawKey = sanitizeShortString(body.catalogKey, 64);
+    const catalogKey = rawKey && findCosmeticByKey(rawKey) ? rawKey : null;
+    const maxUses = Math.max(1, Math.min(5000, Math.round(Number(body.maxUses) || 50)));
+
+    const record: PromoCodeRecord = {
+      code: cleanCode,
+      sparks,
+      catalogKey,
+      maxUses,
+      uses: 0,
+      createdBy: owner.username,
+      createdAt: Date.now(),
+    };
+    promoCodesByCode.set(cleanCode, record);
+    await persistServerStateToDisk();
+
+    if (body.announce !== false) {
+      activeAnnouncement = {
+        id: `ann_code_${Date.now().toString(36)}`,
+        text: `GIFT CODE DROP: Redeem "${cleanCode}" in Themes & Locker for +${sparks} Sparks${catalogKey ? ' + exclusive skin!' : '!'}`,
+        author: owner.username,
+        createdAt: Date.now(),
+      };
+      broadcastAnnouncement();
+    }
+
+    res.status(201).json({ ok: true, promoCode: record });
+  });
+
+  app.delete('/api/admin/promo-codes/:code', async (req: Request, res: Response) => {
+    const owner = requireOwner(req, res);
+    if (!owner) return;
+    const cleanCode = sanitizeShortString(req.params.code, 32).toUpperCase();
+    promoCodesByCode.delete(cleanCode);
+    await persistServerStateToDisk();
+    res.json({ ok: true });
+  });
+
+  const handleAiCoachRequest = async (req: Request, res: Response) => {
     try {
       const body = req.body as Partial<HelperRequestBody>;
       const message = sanitizeShortString(body?.message, 2000);
@@ -2956,11 +4185,22 @@ async function startServer() {
         `Student Skill Level: ${skillLevel}`,
       ];
 
+      if (body.variant && isValidChessVariant(body.variant) && body.variant !== 'standard') {
+        const meta = getVariantMeta(body.variant);
+        contextLines.push(`Chess Variant: ${meta.label} — ${meta.description}`);
+      }
       if (fen) contextLines.push(`Current FEN: ${fen}`);
       if (lastMoveSan) contextLines.push(`Last Move Played: ${lastMoveSan}`);
       if (classification) {
         contextLines.push(
           `Move Classification: ${classification}${classificationReason ? ` (${classificationReason})` : ''}`
+        );
+      }
+
+      if (body.blunderContext) {
+        const b = body.blunderContext;
+        contextLines.push(
+          `Blunder Audit Context: Ply #${Number(b.ply) || 1}, FEN before blunder: ${sanitizeShortString(b.fenBefore, 140)}, Played move: ${sanitizeShortString(b.playedSan, 16)}, Stockfish best move: ${sanitizeShortString(b.bestMoveSan, 16)}, Eval swing: ${sanitizeShortString(b.evalDropText, 40)}`
         );
       }
 
@@ -3057,16 +4297,33 @@ async function startServer() {
         },
       ];
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
-          },
-        },
-      });
+      let modelUsed = 'gemini-4-hydrogen';
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents,
+          config: { systemInstruction },
+        });
+      } catch (primaryErr: unknown) {
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        const primaryStatus = (primaryErr as { status?: number })?.status;
+        const shouldFallback =
+          primaryStatus === 503 ||
+          primaryStatus === 429 ||
+          primaryStatus === 404 ||
+          /503|429|404|NOT_FOUND|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand/i.test(primaryMsg);
+
+        if (!shouldFallback) {
+          throw primaryErr;
+        }
+        modelUsed = 'gemini-3.1-flash-lite';
+        response = await ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents,
+          config: { systemInstruction },
+        });
+      }
 
       const reply = response.text?.trim();
       if (!reply) {
@@ -3074,10 +4331,10 @@ async function startServer() {
         return;
       }
 
-      res.json({ reply });
+      res.json({ reply, modelUsed });
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : 'Unexpected server error';
-      console.error('Gemini chess-helper error:', errorMessage);
+      console.error('Gemini ai-coach error:', errorMessage);
       const isRateExhausted =
         errorMessage.includes('429') ||
         errorMessage.includes('RESOURCE_EXHAUSTED') ||
@@ -3088,7 +4345,10 @@ async function startServer() {
         : errorMessage;
       res.status(500).json({ error: userMsg });
     }
-  });
+  };
+
+  app.post('/api/chess-helper', handleAiCoachRequest);
+  app.post('/api/ai-coach', handleAiCoachRequest);
 
   // ============================================================================
   // 1v1 ONLINE CHESS REST ROUTES
@@ -3108,6 +4368,7 @@ async function startServer() {
       isPublic?: unknown;
       allowTakebacks?: unknown;
       startFen?: unknown;
+      variant?: unknown;
       variantLabel?: unknown;
     };
 
@@ -3141,21 +4402,34 @@ async function startServer() {
 
     const isPublic = body.isPublic !== false;
     const allowTakebacks = body.allowTakebacks !== false;
-    const variantLabel = sanitizeShortString(body.variantLabel, 36) || 'Standard';
+    const variant: ChessVariantId = isValidChessVariant(body.variant) ? body.variant : 'standard';
+    const variantLabel =
+      sanitizeShortString(body.variantLabel, 36) ||
+      (variant !== 'standard' ? getVariantMeta(variant).label : 'Standard');
 
-    let startFen = new Chess().fen();
+    let startFen = getVariantStartFen(variant);
     const rawStartFen = sanitizeShortString(body.startFen, 140);
     if (rawStartFen) {
-      try {
-        const validator = new Chess(rawStartFen);
-        if (validator.isGameOver()) {
-          res.status(400).json({ error: 'Starting FEN is already game over.' });
+      if (variant === 'standard') {
+        try {
+          const validator = new Chess(rawStartFen);
+          if (validator.isGameOver()) {
+            res.status(400).json({ error: 'Starting FEN is already game over.' });
+            return;
+          }
+          startFen = validator.fen();
+        } catch {
+          res.status(400).json({ error: 'Invalid starting FEN provided.' });
           return;
         }
-        startFen = validator.fen();
-      } catch {
-        res.status(400).json({ error: 'Invalid starting FEN provided.' });
-        return;
+      } else {
+        try {
+          parseFenState(rawStartFen);
+          startFen = rawStartFen;
+        } catch {
+          res.status(400).json({ error: 'Invalid starting FEN provided.' });
+          return;
+        }
       }
     }
 
@@ -3168,7 +4442,10 @@ async function startServer() {
       createdAt: now,
       updatedAt: now,
       isPublic,
+      variant,
       variantLabel,
+      checksCount: { w: 0, b: 0 },
+      lastExplodedSquares: [],
       allowTakebacks,
       startFen,
       fen: startFen,
@@ -3398,6 +4675,7 @@ async function startServer() {
     if (activeAnnouncement) {
       ws.send(JSON.stringify({ type: 'announcement:update', announcement: activeAnnouncement }));
     }
+    ws.send(JSON.stringify({ type: 'doublexp:update', doubleXpUntilMs: serverMeta.doubleXpUntilMs }));
     if (!passive) {
       ws.send(JSON.stringify({ type: 'lobby:state', ...serializeLobbySnapshot() }));
       broadcastLobbyState();
@@ -3417,14 +4695,173 @@ async function startServer() {
     }, 25000);
 
     ws.on('message', (raw) => {
-      if (sub.passive) return;
-      let msg: { type?: string; tcId?: unknown; playerName?: unknown; authToken?: unknown };
+      let msg: {
+        type?: string;
+        tcId?: unknown;
+        variant?: unknown;
+        playerName?: unknown;
+        authToken?: unknown;
+        targetUserId?: unknown;
+        challengeId?: unknown;
+        accept?: unknown;
+      };
       try {
         msg = JSON.parse(raw.toString()) as typeof msg;
       } catch {
         return;
       }
       if (!msg || typeof msg.type !== 'string') return;
+
+      if (msg.type === 'presence:auth') {
+        const authUser = verifySessionToken(msg.authToken);
+        if (authUser) {
+          sub.userId = authUser.id;
+          sub.playerName = authUser.username;
+          sub.playerRating = authUser.rating;
+          ws.send(JSON.stringify({ type: 'doublexp:update', doubleXpUntilMs: serverMeta.doubleXpUntilMs }));
+        } else {
+          sub.userId = null;
+        }
+        return;
+      }
+
+      if (msg.type === 'challenge:send') {
+        const challenger = verifySessionToken(msg.authToken);
+        if (!challenger) return;
+        sub.userId = challenger.id;
+        sub.playerName = challenger.username;
+        sub.playerRating = challenger.rating;
+
+        const targetId = sanitizeShortString(msg.targetUserId, 64);
+        const target = usersById.get(targetId);
+        if (!target || target.banned || target.id === challenger.id) {
+          ws.send(JSON.stringify({ type: 'challenge:error', error: 'Player is not available.' }));
+          return;
+        }
+
+        const tcId = typeof msg.tcId === 'string' && QUICK_MATCH_PRESETS[msg.tcId] ? msg.tcId : '5_0';
+        const variant: ChessVariantId = isValidChessVariant(msg.variant) ? msg.variant : 'standard';
+        const now = Date.now();
+        const invite: DirectChallengeInvite = {
+          id: `chal_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+          fromUserId: challenger.id,
+          fromUsername: challenger.username,
+          fromRating: challenger.rating,
+          fromClanTag: getUserClanTag(challenger),
+          toUserId: target.id,
+          variant,
+          timeControlId: tcId,
+          createdAt: now,
+          expiresAt: now + 90_000,
+        };
+        pendingChallenges.set(invite.id, invite);
+        const delivered = pushToUserSockets(target.id, { type: 'challenge:incoming', invite });
+        if (delivered === 0) {
+          pendingChallenges.delete(invite.id);
+          ws.send(JSON.stringify({ type: 'challenge:error', error: `${target.username} is currently offline.` }));
+        } else {
+          ws.send(JSON.stringify({ type: 'challenge:sent', invite }));
+        }
+        return;
+      }
+
+      if (msg.type === 'challenge:respond') {
+        const responder = verifySessionToken(msg.authToken);
+        if (!responder) return;
+        const challengeId = sanitizeShortString(msg.challengeId, 64);
+        const invite = pendingChallenges.get(challengeId);
+        if (!invite || invite.toUserId !== responder.id) return;
+        pendingChallenges.delete(challengeId);
+
+        if (msg.accept !== true || Date.now() > invite.expiresAt) {
+          pushToUserSockets(invite.fromUserId, {
+            type: 'challenge:declined',
+            challengeId,
+            byUsername: responder.username,
+          });
+          return;
+        }
+
+        const challenger = usersById.get(invite.fromUserId);
+        const preset = QUICK_MATCH_PRESETS[invite.timeControlId] || QUICK_MATCH_PRESETS['5_0'];
+        const baseMs = Math.round(preset.baseMin * 60_000);
+        const incMs = preset.incSec * 1000;
+        const code = generateRoomCode();
+        const hostWhite = crypto.randomInt(0, 2) === 0;
+        const cToken = generateSeatToken();
+        const rToken = generateSeatToken();
+        const startFen = getVariantStartFen(invite.variant);
+        const now = Date.now();
+
+        const room: OnlineRoom = {
+          code,
+          createdAt: now,
+          updatedAt: now,
+          isPublic: false,
+          variant: invite.variant,
+          variantLabel: `${getVariantMeta(invite.variant).shortLabel} Challenge`,
+          checksCount: { w: 0, b: 0 },
+          lastExplodedSquares: [],
+          allowTakebacks: false,
+          startFen,
+          fen: startFen,
+          moves: [],
+          status: 'playing',
+          result: '*',
+          resultReason: '',
+          timeControl: { mode: preset.mode, baseMs, incMs },
+          whiteMs: baseMs,
+          blackMs: baseMs,
+          clockActive: false,
+          lastTickAt: now,
+          whiteName: hostWhite ? invite.fromUsername : responder.username,
+          blackName: hostWhite ? responder.username : invite.fromUsername,
+          whiteUserId: hostWhite ? invite.fromUserId : responder.id,
+          blackUserId: hostWhite ? responder.id : invite.fromUserId,
+          whiteRating: hostWhite ? (challenger?.rating ?? invite.fromRating) : responder.rating,
+          blackRating: hostWhite ? responder.rating : (challenger?.rating ?? invite.fromRating),
+          whiteToken: hostWhite ? cToken : rToken,
+          blackToken: hostWhite ? rToken : cToken,
+          hostToken: cToken,
+          hostScore: 0,
+          guestScore: 0,
+          seriesRecorded: false,
+          whiteConnected: false,
+          blackConnected: false,
+          drawOfferBy: null,
+          takebackOfferBy: null,
+          rematchVotes: { w: false, b: false },
+          chat: [],
+          subscribers: new Map(),
+        };
+
+        appendSystemChat(room, `Direct Challenge (${getVariantMeta(invite.variant).label} ${preset.baseMin}+${preset.incSec}): ${room.whiteName} vs ${room.blackName}`);
+        onlineRooms.set(code, room);
+        const snap = serializeRoomSnapshot(room);
+
+        pushToUserSockets(invite.fromUserId, {
+          type: 'challenge:accepted',
+          challengeId,
+          code,
+          seat: hostWhite ? 'w' : 'b',
+          playerToken: cToken,
+          playerName: invite.fromUsername,
+          room: snap,
+        });
+        pushToUserSockets(responder.id, {
+          type: 'challenge:accepted',
+          challengeId,
+          code,
+          seat: hostWhite ? 'b' : 'w',
+          playerToken: rToken,
+          playerName: responder.username,
+          room: snap,
+        });
+        broadcastLobbyState();
+        return;
+      }
+
+      if (sub.passive) return;
 
       if (msg.type === 'queue:join') {
         const tcId = typeof msg.tcId === 'string' && QUICK_MATCH_PRESETS[msg.tcId] ? msg.tcId : '5_0';
@@ -3465,7 +4902,10 @@ async function startServer() {
             createdAt: now,
             updatedAt: now,
             isPublic: true,
+            variant: 'standard',
             variantLabel: 'Quick Match',
+            checksCount: { w: 0, b: 0 },
+            lastExplodedSquares: [],
             allowTakebacks: false,
             startFen,
             fen: startFen,
@@ -3687,8 +5127,8 @@ async function startServer() {
           return;
         }
 
-        const chess = new Chess(room.fen);
-        if (chess.turn() !== seat) {
+        const currentTurn = parseFenState(room.fen).turn;
+        if (currentTurn !== seat) {
           ws.send(JSON.stringify({ type: 'room:state', room: serializeRoomSnapshot(room) }));
           return;
         }
@@ -3697,13 +5137,11 @@ async function startServer() {
         const to = sanitizeShortString(msg.to, 4);
         const promotion = typeof msg.promotion === 'string' ? msg.promotion.slice(0, 1) : undefined;
 
-        let played;
-        try {
-          played = chess.move({ from, to, promotion });
-        } catch {
-          played = null;
-        }
-        if (!played) {
+        const applied = applyVariantMove(room.fen, { from, to, promotion }, room.variant, {
+          startFen: room.startFen,
+          checksCount: room.checksCount,
+        });
+        if (!applied) {
           ws.send(JSON.stringify({ type: 'room:state', room: serializeRoomSnapshot(room) }));
           return;
         }
@@ -3717,39 +5155,27 @@ async function startServer() {
           room.lastTickAt = Date.now();
         }
 
+        room.checksCount = applied.checksCount;
+        room.lastExplodedSquares = applied.explodedSquares;
         room.moves.push({
-          san: played.san,
-          uci: `${played.from}${played.to}${played.promotion ?? ''}`,
-          from: played.from,
-          to: played.to,
-          promotion: played.promotion,
-          captured: played.captured,
-          flags: played.flags,
-          fen: chess.fen(),
+          san: applied.san,
+          uci: applied.uci,
+          from: applied.from,
+          to: applied.to,
+          promotion: applied.promotion,
+          captured: applied.captured,
+          flags: applied.flags,
+          fen: applied.fen,
         });
-        room.fen = chess.fen();
+        room.fen = applied.fen;
         room.drawOfferBy = null;
         room.takebackOfferBy = null;
 
-        if (chess.isGameOver()) {
+        if (applied.gameOver) {
           room.status = 'ended';
           room.clockActive = false;
-          if (chess.isCheckmate()) {
-            room.result = chess.turn() === 'b' ? '1-0' : '0-1';
-            room.resultReason = chess.turn() === 'b' ? 'White wins by checkmate' : 'Black wins by checkmate';
-          } else if (chess.isStalemate()) {
-            room.result = '1/2-1/2';
-            room.resultReason = 'Draw by stalemate';
-          } else if (chess.isThreefoldRepetition()) {
-            room.result = '1/2-1/2';
-            room.resultReason = 'Draw by threefold repetition';
-          } else if (chess.isInsufficientMaterial()) {
-            room.result = '1/2-1/2';
-            room.resultReason = 'Draw by insufficient material';
-          } else {
-            room.result = '1/2-1/2';
-            room.resultReason = 'Draw by 50-move rule';
-          }
+          room.result = applied.result;
+          room.resultReason = applied.resultReason || 'Game over';
           recordRoomSeriesOutcome(room);
           appendSystemChat(room, `Game over (${room.result}): ${room.resultReason}`);
           broadcastLobbyState();
@@ -3809,10 +5235,15 @@ async function startServer() {
       if (msg.type === 'takeback:accept' && room.status === 'playing' && room.allowTakebacks) {
         const requester = room.takebackOfferBy;
         if (requester && requester !== seat && room.moves.length > 0) {
-          const currentTurn = new Chess(room.fen).turn();
+          const currentTurn = parseFenState(room.fen).turn;
           const pliesToPop = currentTurn === requester && room.moves.length >= 2 ? 2 : 1;
           room.moves = room.moves.slice(0, room.moves.length - pliesToPop);
           room.fen = room.moves.length > 0 ? room.moves[room.moves.length - 1].fen : room.startFen;
+          room.lastExplodedSquares = [];
+          room.checksCount = {
+            w: room.moves.filter((m, idx) => idx % 2 === 0 && (m.san.includes('+') || m.san.includes('#'))).length,
+            b: room.moves.filter((m, idx) => idx % 2 === 1 && (m.san.includes('+') || m.san.includes('#'))).length,
+          };
           room.takebackOfferBy = null;
           room.drawOfferBy = null;
           room.lastTickAt = Date.now();
@@ -3900,8 +5331,13 @@ async function startServer() {
           room.blackToken = prevWhiteToken;
           room.blackConnected = prevWhiteConn;
 
+          if (room.variant === 'chess960') {
+            room.startFen = generateChess960Fen();
+          }
           room.fen = room.startFen;
           room.moves = [];
+          room.checksCount = { w: 0, b: 0 };
+          room.lastExplodedSquares = [];
           room.status = 'playing';
           room.result = '*';
           room.resultReason = '';
@@ -3968,7 +5404,10 @@ async function startServer() {
           createdAt: now,
           updatedAt: now,
           isPublic: true,
+          variant: 'standard',
           variantLabel: 'Quick Match',
+          checksCount: { w: 0, b: 0 },
+          lastExplodedSquares: [],
           allowTakebacks: false,
           startFen,
           fen: startFen,

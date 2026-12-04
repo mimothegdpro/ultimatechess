@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Clock, Crown, Lock, Palette, RotateCcw, Shield, Sparkles, Star } from 'lucide-react';
+import { Check, Clock, Crown, Gift, Lock, Palette, RotateCcw, Shield, Sparkles, Star, Swords } from 'lucide-react';
 import type {
   BoardThemeId,
   CosmeticCategory,
@@ -50,7 +50,7 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
   settings,
   onUpdateSettings,
 }) => {
-  const { user, openAuthModal, updateCosmetics, claimEventReward } = useAuth();
+  const { user, authToken, openAuthModal, updateCosmetics, claimEventReward, refreshAccount } = useAuth();
   const [activeTab, setActiveTab] = useState<LockerTab>('board');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [previewBoard, setPreviewBoard] = useState<BoardThemeId>(settings.boardTheme);
@@ -60,6 +60,8 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
   const [previewTitle, setPreviewTitle] = useState<string>(user?.title || '');
   const [rippleCounter, setRippleCounter] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [promoCodeInput, setPromoCodeInput] = useState('');
+  const [redeemingCode, setRedeemingCode] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
@@ -284,6 +286,52 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
     }
   };
 
+  const handleRedeemPromoCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) {
+      openAuthModal('login');
+      return;
+    }
+    const clean = promoCodeInput.trim().toUpperCase();
+    if (!clean) return;
+    setRedeemingCode(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/locker/redeem', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ code: clean }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        sparksAwarded?: number;
+        unlockedKey?: string | null;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Invalid or expired gift code.');
+      }
+      await refreshAccount();
+      setPromoCodeInput('');
+      const parts: string[] = [];
+      if (data.sparksAwarded) parts.push(`+${data.sparksAwarded} Sparks`);
+      if (data.unlockedKey) parts.push(`Unlocked ${data.unlockedKey}`);
+      setFeedback({
+        type: 'ok',
+        text: `Code redeemed! ${parts.join(' & ') || 'Reward claimed.'}`,
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to redeem code.',
+      });
+    } finally {
+      setRedeemingCode(false);
+    }
+  };
+
   const visibleItems = useMemo(() => {
     if (activeTab === 'all-event') {
       return COSMETIC_CATALOG.filter((c) => c.availability === 'event-beginning');
@@ -344,6 +392,41 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
             </div>
           </div>
         </section>
+
+        {/* Redeem Free Gift Code Strip */}
+        <form
+          onSubmit={(e) => void handleRedeemPromoCode(e)}
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#13161E] px-4 py-3"
+        >
+          <div className="flex items-center gap-2.5 text-xs">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/35 bg-amber-500/15 text-amber-300">
+              <Gift className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="font-semibold text-zinc-100">Redeem Owner Gift Code</div>
+              <div className="text-[11px] text-zinc-400">
+                Enter promotional codes hosted by the Owner for free Sparks or exclusive unlocks.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <input
+              type="text"
+              maxLength={24}
+              value={promoCodeInput}
+              onChange={(e) => setPromoCodeInput(e.target.value.toUpperCase())}
+              placeholder="ENTER CODE"
+              className="w-40 rounded-lg border border-white/10 bg-[#0A0C10] px-3 py-1.5 font-mono text-xs uppercase text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400/50 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={redeemingCode || !promoCodeInput.trim()}
+              className="rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-[#140E05] hover:bg-amber-400 disabled:opacity-45"
+            >
+              {redeemingCode ? 'Redeeming...' : 'Redeem'}
+            </button>
+          </div>
+        </form>
 
         {feedback && (
           <div
@@ -477,9 +560,13 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
                                 ? 'Default / Clean Look'
                                 : isOwnerItem
                                   ? 'Owner Exclusive'
-                                  : isEventItem
-                                    ? 'The Beginning · 30-Day Limited'
-                                    : 'Standard'}
+                                  : item.availability === 'boss-reward'
+                                    ? 'Boss Gauntlet Reward'
+                                    : item.availability === 'clan-reward'
+                                      ? 'Clan Club Reward'
+                                      : isEventItem
+                                        ? 'The Beginning · 30-Day Limited'
+                                        : 'Standard'}
                             </div>
                           </div>
                         </div>
@@ -533,6 +620,16 @@ export const ThemesLockerWorkspace: React.FC<ThemesLockerWorkspaceProps> = ({
                         <span className="inline-flex items-center gap-1 rounded bg-purple-500/15 border border-purple-400/30 px-2 py-1 text-[10px] font-semibold text-purple-200">
                           <Shield className="h-3 w-3" />
                           Owner Granted Only
+                        </span>
+                      ) : item.availability === 'boss-reward' ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 border border-rose-400/30 px-2 py-1 text-[10px] font-semibold text-rose-200">
+                          <Swords className="h-3 w-3" />
+                          Win Boss Gauntlet
+                        </span>
+                      ) : item.availability === 'clan-reward' ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 border border-sky-400/30 px-2 py-1 text-[10px] font-semibold text-sky-200">
+                          <Shield className="h-3 w-3" />
+                          Join / Found a Clan
                         </span>
                       ) : eventLockedForever ? (
                         <span className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 text-[10px] font-semibold text-zinc-400">

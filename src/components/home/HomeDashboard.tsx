@@ -9,10 +9,12 @@ import {
   Crown,
   Flame,
   GitBranch,
+  History,
   Library,
   LogIn,
   Medal,
   Palette,
+  Play,
   Puzzle,
   Radio,
   Sparkles,
@@ -26,19 +28,24 @@ import { CURATED_PUZZLES } from '../../data/puzzles';
 import { THE_BEGINNING_EVENT } from '../../data/cosmetics';
 import { useAuth } from '../../context/AuthContext';
 import { FlairIcon, OwnerRoleBadge, PlayerIdentityBadge } from '../auth/PlayerIdentityBadge';
+import { MatchReplayModal } from '../replay/MatchReplayModal';
 import type {
   ActivityFeedItem,
   ArenaTournament,
+  DailyQuestItem,
   GameReviewReport,
   LeaderboardEntry,
+  MatchHistoryEntry,
   PuzzleStats,
   RepertoireLine,
   StoredGame,
+  StudioSettings,
   WorkspaceSection,
   WorkspaceTab,
 } from '../../types/chess';
 
 interface HomeDashboardProps {
+  settings: StudioSettings;
   tabs: WorkspaceTab[];
   games: StoredGame[];
   reviews: GameReviewReport[];
@@ -47,7 +54,7 @@ interface HomeDashboardProps {
   onNavigate: (section: WorkspaceSection) => void;
   onSelectTab: (tabId: string) => void;
   onNewAnalysisTab: () => void;
-  onOpenGameInAnalysis: (pgn: string, title: string) => void;
+  onOpenGameInAnalysis: (pgn: string, title: string, targetPly?: number) => void;
   onOpenGameInReview: (pgn: string) => void;
 }
 
@@ -83,6 +90,7 @@ function formatShortCountdown(msRemaining: number): string {
 }
 
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
+  settings,
   tabs,
   games,
   reviews,
@@ -94,7 +102,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onOpenGameInAnalysis,
   onOpenGameInReview,
 }) => {
-  const { user, openAuthModal, openAdminModal } = useAuth();
+  const { user, authToken, doubleXpUntilMs, openAuthModal, openAdminModal, refreshAccount } = useAuth();
   const [countdown, setCountdown] = useState(() => getCountdownParts(THE_BEGINNING_EVENT.endsAtMs));
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -103,6 +111,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [activeTournament, setActiveTournament] = useState<ArenaTournament | null>(null);
   const [activityFeed, setActivityFeed] = useState<ActivityFeedItem[]>([]);
   const [topPlayers, setTopPlayers] = useState<LeaderboardEntry[]>([]);
+  const [dailyQuests, setDailyQuests] = useState<DailyQuestItem[]>([]);
+  const [matchHistory, setMatchHistory] = useState<MatchHistoryEntry[]>([]);
+  const [replayMatch, setReplayMatch] = useState<MatchHistoryEntry | null>(null);
+  const [claimingQuestId, setClaimingQuestId] = useState<string | null>(null);
 
   const loadLiveHub = useCallback(async () => {
     try {
@@ -154,6 +166,54 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
     return () => window.clearInterval(poll);
   }, [loadLiveHub]);
 
+  const loadPersonalProgress = useCallback(async () => {
+    if (!authToken) {
+      setDailyQuests([]);
+      setMatchHistory([]);
+      return;
+    }
+    try {
+      const [qRes, mRes] = await Promise.all([
+        fetch('/api/quests', { headers: { Authorization: `Bearer ${authToken}` } }),
+        fetch('/api/match-history', { headers: { Authorization: `Bearer ${authToken}` } }),
+      ]);
+      if (qRes.ok) {
+        const qData = (await qRes.json()) as { quests?: DailyQuestItem[] };
+        setDailyQuests(qData.quests || []);
+      }
+      if (mRes.ok) {
+        const mData = (await mRes.json()) as { matches?: MatchHistoryEntry[] };
+        setMatchHistory(mData.matches || []);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    void loadPersonalProgress();
+  }, [loadPersonalProgress, user?.updatedAt]);
+
+  const handleClaimQuest = async (questId: string) => {
+    if (!authToken) return;
+    setClaimingQuestId(questId);
+    try {
+      const res = await fetch('/api/quests/claim', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ questId }),
+      });
+      if (res.ok) {
+        await Promise.all([loadPersonalProgress(), refreshAccount()]);
+      }
+    } finally {
+      setClaimingQuestId(null);
+    }
+  };
+
   useEffect(() => {
     const id = window.setInterval(() => {
       const current = Date.now();
@@ -188,6 +248,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     role={user.role}
                     title={user.title}
                     flair={user.flair}
+                    clanTag={user.clanTag}
                     rating={user.rating}
                     showTitleAbove
                   />
@@ -195,11 +256,16 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     Ready for your next game?
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-400">
-                    Record: {user.wins}W / {user.losses}L / {user.draws}D · Bots defeated:{' '}
-                    {defeatedBotCount}/7 · Event Sparks:{' '}
+                    Record: {user.wins}W / {user.losses}L / {user.draws}D · Boss Gauntlet:{' '}
+                    {user.bossStageCleared ?? 0}/10 · Event Sparks:{' '}
                     <span className="font-mono font-semibold text-amber-300 tabular-nums">
                       {user.role === 'owner' && user.infiniteUnlock ? 'INFINITE' : user.eventCurrency}
                     </span>
+                    {doubleXpUntilMs > nowMs && (
+                      <span className="ml-2 inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                        2X SPARKS ACTIVE
+                      </span>
+                    )}
                   </p>
                 </div>
               ) : (
@@ -666,46 +732,138 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </p>
             </div>
 
-            {/* Event Missions */}
+            {/* Daily Solo Quests */}
             <div className="space-y-1.5 flex-1">
-              <button
-                type="button"
-                onClick={() => onNavigate('puzzles')}
-                className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-amber-400/40"
-              >
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className={`h-3.5 w-3.5 ${puzzleStats.solvedIds.length > 0 ? 'text-emerald-400' : 'text-zinc-600'}`} />
-                  <span className="text-xs text-zinc-200">Solve Tactical Puzzles</span>
-                </div>
-                <span className="font-mono text-[11px] font-bold text-amber-300">+10 ⚡</span>
-              </button>
+              {user && dailyQuests.length > 0 ? (
+                dailyQuests.map((q) => {
+                  const pct = Math.min(100, Math.round((q.progress / q.target) * 100));
+                  const canClaim = q.progress >= q.target && !q.claimed;
+                  return (
+                    <div
+                      key={q.id}
+                      className="rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-zinc-200 truncate">{q.title}</span>
+                        {q.claimed ? (
+                          <span className="font-mono text-[10px] font-bold text-emerald-400">CLAIMED</span>
+                        ) : canClaim ? (
+                          <button
+                            type="button"
+                            disabled={claimingQuestId === q.id}
+                            onClick={() => void handleClaimQuest(q.id)}
+                            className="rounded bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-[#140E05] hover:bg-amber-400"
+                          >
+                            Claim +{q.rewardSparks}⚡
+                          </button>
+                        ) : (
+                          <span className="font-mono text-[10px] text-amber-300">
+                            {q.progress}/{q.target} · +{q.rewardSparks}⚡
+                          </span>
+                        )}
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+                        <div
+                          className="h-full rounded-full bg-amber-400 transition-all"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('puzzles')}
+                    className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-amber-400/40"
+                  >
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className={`h-3.5 w-3.5 ${puzzleStats.solvedIds.length > 0 ? 'text-emerald-400' : 'text-zinc-600'}`} />
+                      <span className="text-xs text-zinc-200">Solve Tactical Puzzles</span>
+                    </div>
+                    <span className="font-mono text-[11px] font-bold text-amber-300">+10 ⚡</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => onNavigate('bots')}
-                className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-emerald-400/40"
-              >
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className={`h-3.5 w-3.5 ${defeatedBotCount > 0 ? 'text-emerald-400' : 'text-zinc-600'}`} />
-                  <span className="text-xs text-zinc-200">Defeat a Gauntlet Bot</span>
-                </div>
-                <span className="font-mono text-[11px] font-bold text-emerald-300">+25 ⚡</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('bots')}
+                    className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-emerald-400/40"
+                  >
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className={`h-3.5 w-3.5 ${defeatedBotCount > 0 ? 'text-emerald-400' : 'text-zinc-600'}`} />
+                      <span className="text-xs text-zinc-200">Challenge 10-Stage Boss Gauntlet</span>
+                    </div>
+                    <span className="font-mono text-[11px] font-bold text-emerald-300">+25 ⚡</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => onNavigate('tournaments')}
-                className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-amber-400/40"
-              >
-                <div className="flex items-center gap-2">
-                  <Trophy className="h-3.5 w-3.5 text-amber-400" />
-                  <span className="text-xs text-zinc-200">Win Hourly Blitz Arena</span>
-                </div>
-                <span className="font-mono text-[11px] font-bold text-amber-300">+50 ⚡</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('tournaments')}
+                    className="flex w-full items-center justify-between rounded-md border border-white/[0.06] bg-[#13151A] px-2.5 py-2 text-left hover:border-amber-400/40"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Trophy className="h-3.5 w-3.5 text-amber-400" />
+                      <span className="text-xs text-zinc-200">Win Hourly Blitz Arena</span>
+                    </div>
+                    <span className="font-mono text-[11px] font-bold text-amber-300">+50 ⚡</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </section>
+
+        {/* Personal Match History & Interactive Replays */}
+        {user && (
+          <section className="rounded-lg border border-white/[0.08] bg-[#1B1E24] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-sky-400" />
+                <h2 className="font-display text-sm font-bold text-zinc-100">
+                  Recent Match History &amp; Replays ({matchHistory.length})
+                </h2>
+              </div>
+              <span className="text-[11px] text-zinc-500">
+                1-click PGN export, move scrubber &amp; AI Blunder Explainer
+              </span>
+            </div>
+
+            {matchHistory.length === 0 ? (
+              <div className="rounded-md border border-dashed border-white/10 bg-[#13151A] p-4 text-center text-xs text-zinc-500">
+                Play an online match, tournament round, or Boss Gauntlet stage to record interactive replays here.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {matchHistory.slice(0, 6).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setReplayMatch(m)}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#13151A] px-3 py-2.5 text-left hover:border-sky-400/45 hover:bg-[#171C26]"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-emerald-300">
+                          {m.variant}
+                        </span>
+                        <span className="truncate text-xs font-semibold text-zinc-100">
+                          {m.whiteName} vs {m.blackName}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-zinc-500">
+                        {m.result} · {m.moves.length} plies · {m.resultReason}
+                      </div>
+                    </div>
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-sky-400/35 bg-sky-500/15 text-sky-300">
+                      <Play className="h-3.5 w-3.5" />
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* Metrics Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-white/[0.07] rounded-lg border border-white/[0.08] bg-[#1B1E24]">
@@ -961,6 +1119,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </section>
         </div>
       </div>
+
+      {replayMatch && (
+        <MatchReplayModal
+          match={replayMatch}
+          settings={settings}
+          onClose={() => setReplayMatch(null)}
+          onOpenInAnalysis={onOpenGameInAnalysis}
+        />
+      )}
     </div>
   );
 };

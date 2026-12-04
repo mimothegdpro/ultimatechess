@@ -4,6 +4,7 @@ export type WorkspaceSection =
   | 'bots'
   | 'online'
   | 'tournaments'
+  | 'clans'
   | 'leaderboard'
   | 'locker'
   | 'analysis'
@@ -18,6 +19,8 @@ export type WorkspaceSection =
   | 'engines'
   | 'databases'
   | 'settings';
+
+export type ChessVariantId = 'standard' | 'chess960' | 'koth' | 'three-check' | 'atomic';
 
 export type MoveClassification =
   | 'brilliant'
@@ -128,7 +131,11 @@ export type BoardThemeId =
   | 'midnight'
   | 'obsidian'
   | 'founders-gold'
-  | 'celestial-gold';
+  | 'celestial-gold'
+  | 'boss-inferno'
+  | 'boss-void'
+  | 'boss-aurelia'
+  | 'clan-banner-gold';
 
 export type PieceThemeId = 'cburnett' | 'ivory-onyx' | 'studio-mono' | 'neo-gold';
 export type RippleAccentId = 'teal' | 'amber' | 'ice' | 'genesis-trail';
@@ -144,10 +151,14 @@ export type FlairId =
   | 'tactician-flame'
   | 'tournament-champion'
   | 'event-beginning'
-  | 'supreme-architect';
+  | 'supreme-architect'
+  | 'boss-challenger'
+  | 'boss-slayer'
+  | 'grand-overlord'
+  | 'clan-captain';
 
 export type CosmeticCategory = 'board' | 'piece' | 'highlight' | 'flair' | 'title';
-export type CosmeticAvailability = 'free' | 'event-beginning' | 'owner-only';
+export type CosmeticAvailability = 'free' | 'event-beginning' | 'owner-only' | 'boss-reward' | 'clan-reward';
 
 export interface CosmeticItem {
   id: string;
@@ -196,8 +207,125 @@ export interface PublicUserAccount {
   eventCurrency: number;
   infiniteUnlock: boolean;
   defeatedBots: string[];
+  bossStageCleared?: number;
+  clanId?: string | null;
+  clanTag?: string | null;
+  matchHistoryCount?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface MatchHistoryMove {
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  promotion?: string;
+  captured?: string;
+  flags?: string;
+  fen: string;
+}
+
+export interface MatchHistoryEntry {
+  id: string;
+  playedAt: number;
+  mode: 'online' | 'bot' | 'boss' | 'tournament';
+  variant: ChessVariantId;
+  variantLabel?: string;
+  whiteName: string;
+  blackName: string;
+  whiteRating?: number | null;
+  blackRating?: number | null;
+  playerColor: 'w' | 'b';
+  result: '1-0' | '0-1' | '1/2-1/2';
+  resultReason: string;
+  startFen: string;
+  pgn: string;
+  moves: MatchHistoryMove[];
+}
+
+export interface DailyQuestItem {
+  id: string;
+  kind: 'puzzles' | 'bots' | 'variant_or_online';
+  title: string;
+  description: string;
+  target: number;
+  progress: number;
+  rewardSparks: number;
+  rewardElo: number;
+  claimed: boolean;
+}
+
+export interface FriendSummary {
+  id: string;
+  username: string;
+  rating: number;
+  role: UserRole;
+  title: string;
+  flair: FlairId;
+  clanTag?: string | null;
+  presence: 'online' | 'in-game' | 'offline';
+  currentRoomCode?: string | null;
+}
+
+export interface DirectChallengeInvite {
+  id: string;
+  fromUserId: string;
+  fromUsername: string;
+  fromRating: number;
+  fromClanTag?: string | null;
+  toUserId: string;
+  variant: ChessVariantId;
+  timeControlId: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface ClanProfile {
+  id: string;
+  tag: string;
+  name: string;
+  description: string;
+  emblem: 'shield' | 'crown' | 'flame' | 'swords';
+  leaderId: string;
+  leaderName: string;
+  memberIds: string[];
+  weeklyWins: number;
+  weeklyPoints: number;
+  totalGames: number;
+  weekKey: string;
+  createdAt: number;
+}
+
+export interface WeeklyClanLeaderboardEntry {
+  rank: number;
+  clanId: string;
+  tag: string;
+  name: string;
+  emblem: ClanProfile['emblem'];
+  memberCount: number;
+  weeklyWins: number;
+  weeklyPoints: number;
+}
+
+export interface PromoCodeRecord {
+  code: string;
+  sparks: number;
+  catalogKey?: string | null;
+  maxUses: number;
+  uses: number;
+  createdBy: string;
+  createdAt: number;
+}
+
+export interface AdminServerStats {
+  activeRooms: number;
+  connectedSockets: number;
+  onlineUsersCount: number;
+  totalAccounts: number;
+  totalGamesPlayed: number;
+  totalClans: number;
+  doubleXpUntilMs: number;
 }
 
 export interface GlobalAnnouncement {
@@ -441,13 +569,14 @@ export interface LeaderboardEntry {
   draws: number;
   title: string;
   flair: FlairId;
+  clanTag?: string | null;
   equippedBoard: BoardThemeId;
   equippedPiece: PieceThemeId;
 }
 
 export interface ActivityFeedItem {
   id: string;
-  type: 'match_ended' | 'tournament_joined' | 'tournament_win' | 'puzzle_streak' | 'bot_defeated';
+  type: 'match_ended' | 'tournament_joined' | 'tournament_win' | 'puzzle_streak' | 'bot_defeated' | 'boss_defeated' | 'clan_war';
   title: string;
   description: string;
   timestamp: number;

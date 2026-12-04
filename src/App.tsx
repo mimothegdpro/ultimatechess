@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
-import { Megaphone, X } from 'lucide-react';
+import { Megaphone, X, Zap } from 'lucide-react';
 import type {
   ChatMessage,
   ClosedTabEntry,
@@ -77,6 +77,9 @@ import { ThemesLockerWorkspace } from './components/locker/ThemesLockerWorkspace
 import { Online1v1Workspace } from './components/online/Online1v1Workspace';
 import { TournamentsWorkspace } from './components/tournaments/TournamentsWorkspace';
 import { LeaderboardWorkspace } from './components/leaderboard/LeaderboardWorkspace';
+import { ClansWorkspace } from './components/clans/ClansWorkspace';
+import { FriendsDrawer } from './components/social/FriendsDrawer';
+import { ChallengeToastOverlay } from './components/social/ChallengeToastOverlay';
 import { EngineManagerWorkspace } from './components/system/EngineManagerWorkspace';
 import { DatabaseManagerWorkspace } from './components/system/DatabaseManagerWorkspace';
 import { SettingsWorkspace } from './components/system/SettingsWorkspace';
@@ -101,7 +104,14 @@ function createAnalysisTab(indexNum: number, engineConfig: EngineConfig, title?:
 }
 
 export default function App() {
-  const { user, activeAnnouncement, dismissAnnouncement, updatePreferences } = useAuth();
+  const {
+    user,
+    activeAnnouncement,
+    dismissAnnouncement,
+    updatePreferences,
+    pendingAcceptedMatch,
+    doubleXpUntilMs,
+  } = useAuth();
   const [ready, setReady] = useState(false);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('home');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
@@ -138,6 +148,12 @@ export default function App() {
       setActiveSection('online');
     }
   }, [pendingOnlineRoom]);
+
+  useEffect(() => {
+    if (pendingAcceptedMatch) {
+      setActiveSection('online');
+    }
+  }, [pendingAcceptedMatch]);
 
   // Gemini Chess Helper state
   const [helperMessages, setHelperMessages] = useState<ChatMessage[]>([]);
@@ -801,10 +817,18 @@ export default function App() {
           </div>
         )}
 
+        {doubleXpUntilMs > Date.now() && (
+          <div className="flex items-center justify-center gap-2 border-b border-amber-400/30 bg-amber-500/10 px-4 py-1 text-[11px] font-semibold text-amber-200">
+            <Zap className="h-3.5 w-3.5 text-amber-300" />
+            <span>Double XP Hour is LIVE — Earn 2x Launch Sparks on all wins, puzzles, &amp; daily quests!</span>
+          </div>
+        )}
+
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <main className="min-w-0 flex-1 overflow-hidden">
             {activeSection === 'home' && (
               <HomeDashboard
+                settings={settings}
                 tabs={tabs}
                 games={games}
                 reviews={reviews}
@@ -873,6 +897,8 @@ export default function App() {
                 onNavigate={setActiveSection}
               />
             )}
+
+            {activeSection === 'clans' && <ClansWorkspace />}
 
             {activeSection === 'leaderboard' && <LeaderboardWorkspace />}
 
@@ -1108,6 +1134,13 @@ export default function App() {
         </div>
       </div>
       <AuthModal onOpenLocker={() => setActiveSection('locker')} />
+      <FriendsDrawer
+        onSpectateRoom={(code) => {
+          setPendingOnlineRoom(code);
+          setActiveSection('online');
+        }}
+      />
+      <ChallengeToastOverlay />
       <AdminPanelModal
         onSpectateRoom={(code) => {
           setPendingOnlineRoom(code);

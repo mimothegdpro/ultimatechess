@@ -128,6 +128,34 @@ export const TournamentChampionFlairSvg: React.FC<{ className?: string }> = ({ c
   </svg>
 );
 
+export const BossChallengerFlairSvg: React.FC<{ className?: string }> = ({ className = 'h-3.5 w-3.5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path d="M12 2L19 7V13C19 17.5 15.8 20.8 12 22C8.2 20.8 5 17.5 5 13V7L12 2Z" fill="#0EA5E9" stroke="#BAE6FD" strokeWidth="1.2" />
+    <path d="M12 6.5L13.8 10.5L18 11L15 13.8L15.8 18L12 15.8L8.2 18L9 13.8L6 11L10.2 10.5L12 6.5Z" fill="#E0F2FE" />
+  </svg>
+);
+
+export const BossSlayerFlairSvg: React.FC<{ className?: string }> = ({ className = 'h-3.5 w-3.5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path d="M5 4L19 18M19 4L5 18" stroke="#FB7185" strokeWidth="2.4" strokeLinecap="round" />
+    <path d="M12 2L14.5 9L22 12L14.5 15L12 22L9.5 15L2 12L9.5 9L12 2Z" fill="#F43F5E" fillOpacity="0.85" stroke="#FECDD3" strokeWidth="1" />
+  </svg>
+);
+
+export const GrandOverlordFlairSvg: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <polygon points="12,2 16,8 22,6 19,15 12,22 5,15 2,6 8,8" fill="#A855F7" stroke="#F3E8FF" strokeWidth="1.2" strokeLinejoin="round" />
+    <circle cx="12" cy="12" r="2.3" fill="#FDE047" />
+  </svg>
+);
+
+export const ClanCaptainFlairSvg: React.FC<{ className?: string }> = ({ className = 'h-3.5 w-3.5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path d="M12 2.5L20 6V12.5C20 17.2 16.5 20.8 12 22C7.5 20.8 4 17.2 4 12.5V6L12 2.5Z" fill="#10B981" stroke="#A7F3D0" strokeWidth="1.3" />
+    <path d="M9 12L11 14L15 9.5" stroke="#ECFDF5" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
 export const FlairIcon: React.FC<{ flair?: FlairId; className?: string }> = ({
   flair = 'none',
   className,
@@ -139,6 +167,14 @@ export const FlairIcon: React.FC<{ flair?: FlairId; className?: string }> = ({
       return <BeginningFlairSvg className={className} />;
     case 'tournament-champion':
       return <TournamentChampionFlairSvg className={className} />;
+    case 'boss-challenger':
+      return <BossChallengerFlairSvg className={className} />;
+    case 'boss-slayer':
+      return <BossSlayerFlairSvg className={className} />;
+    case 'grand-overlord':
+      return <GrandOverlordFlairSvg className={className} />;
+    case 'clan-captain':
+      return <ClanCaptainFlairSvg className={className} />;
     case 'knight-crest':
       return <KnightCrestSvg className={className} />;
     case 'tactician-flame':
@@ -199,6 +235,7 @@ interface PlayerIdentityBadgeProps {
   role?: UserRole | null;
   title?: string;
   flair?: FlairId;
+  clanTag?: string | null;
   rating?: number | null;
   suffix?: string;
   compact?: boolean;
@@ -210,6 +247,7 @@ export const PlayerIdentityBadge: React.FC<PlayerIdentityBadgeProps> = ({
   role,
   title,
   flair,
+  clanTag,
   rating,
   suffix,
   compact = false,
@@ -230,6 +268,11 @@ export const PlayerIdentityBadge: React.FC<PlayerIdentityBadgeProps> = ({
         )}
         {!showTitleAbove && title && <TitleTag title={title} compact={compact} />}
         {isOwner && <OwnerRoleBadge compact={compact} />}
+        {clanTag && (
+          <span className="shrink-0 font-mono text-[10px] font-bold text-emerald-300/90">
+            [{clanTag}]
+          </span>
+        )}
         <span
           className={`truncate font-display font-semibold ${
             isOwner ? 'text-amber-100' : 'text-zinc-100'

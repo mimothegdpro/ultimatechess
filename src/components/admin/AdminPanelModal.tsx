@@ -24,8 +24,10 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AdminServerStats,
   ArenaTournament,
   FlairId,
+  PromoCodeRecord,
   PublicUserAccount,
   UserRole,
   WorkspaceSection,
@@ -97,9 +99,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [tourneyPrizeTitle, setTourneyPrizeTitle] = useState('Arena Master');
   const [tourneyPrizeFlair, setTourneyPrizeFlair] = useState<FlairId>('tournament-champion');
 
-  // Broadcast & Airdrop
+  // Broadcast & Airdrop & God-Mode Live Server Controls
   const [announceMsg, setAnnounceMsg] = useState('');
   const [airdropAmount, setAirdropAmount] = useState('150');
+  const [serverStats, setServerStats] = useState<AdminServerStats | null>(null);
+  const [promoCodes, setPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [newPromoCode, setNewPromoCode] = useState('');
+  const [newPromoSparks, setNewPromoSparks] = useState('150');
+  const [newPromoCatalogKey, setNewPromoCatalogKey] = useState('');
+  const [newPromoMaxUses, setNewPromoMaxUses] = useState('50');
 
   const loadOverview = useCallback(async () => {
     if (!authToken || user?.role !== 'owner') return;
@@ -116,12 +124,16 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       const data = (await overviewRes.json()) as {
         users?: PublicUserAccount[];
         rooms?: AdminRoomRow[];
+        stats?: AdminServerStats;
+        promoCodes?: PromoCodeRecord[];
         announcement?: { id: string; text: string; author: string; createdAt: number } | null;
         error?: string;
       };
       if (!overviewRes.ok) throw new Error(data.error || 'Failed to load admin overview.');
       setUsers(data.users || []);
       setRooms(data.rooms || []);
+      setServerStats(data.stats || null);
+      setPromoCodes(data.promoCodes || []);
       if (data.announcement) {
         setAnnounceMsg(data.announcement.text);
       }
@@ -411,6 +423,40 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     }
   };
 
+  const handleToggleDoubleXp = async (minutes: number) => {
+    const res = await sendAdmin('/api/admin/double-xp', { minutes });
+    if (res) {
+      setNotice({
+        type: 'ok',
+        text: minutes > 0 ? `Double XP Hour (2x Sparks) activated for ${minutes} minutes!` : 'Double XP Hour ended.',
+      });
+      await loadOverview();
+    }
+  };
+
+  const handleCreatePromoCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await sendAdmin('/api/admin/promo-codes', {
+      code: newPromoCode.trim().toUpperCase(),
+      sparks: Number(newPromoSparks) || 0,
+      catalogKey: newPromoCatalogKey || undefined,
+      maxUses: Number(newPromoMaxUses) || 50,
+    });
+    if (res) {
+      setNotice({ type: 'ok', text: `Gift code created & ready for players to redeem in Locker!` });
+      setNewPromoCode('');
+      await loadOverview();
+    }
+  };
+
+  const handleDeletePromoCode = async (code: string) => {
+    const res = await sendAdmin(`/api/admin/promo-codes/${encodeURIComponent(code)}`, {}, 'DELETE');
+    if (res) {
+      setNotice({ type: 'ok', text: `Promo code ${code} deleted.` });
+      await loadOverview();
+    }
+  };
+
   const filteredUsers = users.filter((u) => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return true;
@@ -453,28 +499,44 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0F1219] px-5 py-2.5">
-          {(
-            [
-              { id: 'users', label: `Users & Control (${users.length})` },
-              { id: 'tournaments', label: `Tournaments (${tournaments.length})` },
-              { id: 'rooms', label: `Live Rooms (${rooms.length})` },
-              { id: 'broadcast', label: 'Airdrops, Broadcast & Perks' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                tab === t.id
-                  ? 'bg-amber-500 text-[#171104]'
-                  : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0F1219] px-5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { id: 'users', label: `Users & Control (${users.length})` },
+                { id: 'tournaments', label: `Tournaments (${tournaments.length})` },
+                { id: 'rooms', label: `Live Rooms (${rooms.length})` },
+                { id: 'broadcast', label: 'God Mode, Codes & Perks' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  tab === t.id
+                    ? 'bg-amber-500 text-[#171104]'
+                    : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {serverStats && (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-400">
+              <span className="rounded bg-white/[0.05] px-2 py-0.5 text-emerald-300">
+                {serverStats.onlineUsersCount} users / {serverStats.connectedSockets} sockets
+              </span>
+              <span className="rounded bg-white/[0.05] px-2 py-0.5 text-sky-300">
+                {serverStats.activeRooms} rooms
+              </span>
+              <span className="rounded bg-white/[0.05] px-2 py-0.5 text-amber-300">
+                {serverStats.totalGamesPlayed} games · {serverStats.totalClans} clans
+              </span>
+            </div>
+          )}
         </div>
 
         {notice && (
@@ -724,6 +786,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           role={u.role}
                           title={u.title}
                           flair={u.flair}
+                          clanTag={u.clanTag}
                         />
                         {u.banned && (
                           <span className="rounded bg-rose-500/20 border border-rose-400/40 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
@@ -1170,6 +1233,124 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     Trigger Live Club Activity Pulse
                   </button>
                 </div>
+              </div>
+
+              {/* Double XP Hour + Gift Code Generator */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-amber-400/35 bg-[#0D1017] p-4 space-y-3 flex flex-col justify-between">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2 font-display text-sm font-bold text-amber-300">
+                      <Zap className="h-4 w-4" />
+                      <span>Global Double XP Hour (2x Sparks)</span>
+                    </div>
+                    <p className="text-xs text-zinc-400">
+                      {serverStats && serverStats.doubleXpUntilMs > Date.now()
+                        ? `ACTIVE now — doubles all Puzzle, Bot, Boss, Online, & Quest Sparks until ${new Date(serverStats.doubleXpUntilMs).toLocaleTimeString()}.`
+                        : 'Grant a server-wide 60-minute 2x Sparks boost to reward everyone playing right now.'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleDoubleXp(60)}
+                      className="flex-1 rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-[#171104] hover:bg-amber-400"
+                    >
+                      Activate 60-Min 2X XP
+                    </button>
+                    {serverStats && serverStats.doubleXpUntilMs > Date.now() && (
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleDoubleXp(0)}
+                        className="rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleCreatePromoCode(e)}
+                  className="rounded-xl border border-purple-400/35 bg-[#0D1017] p-4 space-y-2.5"
+                >
+                  <div className="flex items-center gap-2 font-display text-sm font-bold text-purple-300">
+                    <Gift className="h-4 w-4" />
+                    <span>Free Gift Code Generator</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    <input
+                      type="text"
+                      maxLength={20}
+                      placeholder="CODE (optional)"
+                      value={newPromoCode}
+                      onChange={(e) => setNewPromoCode(e.target.value.toUpperCase())}
+                      className="rounded border border-white/10 bg-[#090B10] px-2.5 py-1.5 font-mono uppercase text-zinc-100"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      placeholder="Sparks"
+                      value={newPromoSparks}
+                      onChange={(e) => setNewPromoSparks(e.target.value)}
+                      className="rounded border border-white/10 bg-[#090B10] px-2.5 py-1.5 font-mono text-zinc-100"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={5000}
+                      placeholder="Max uses"
+                      value={newPromoMaxUses}
+                      onChange={(e) => setNewPromoMaxUses(e.target.value)}
+                      className="rounded border border-white/10 bg-[#090B10] px-2.5 py-1.5 font-mono text-zinc-100"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={newPromoCatalogKey}
+                      onChange={(e) => setNewPromoCatalogKey(e.target.value)}
+                      className="flex-1 rounded border border-white/10 bg-[#090B10] px-2.5 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="">Sparks Only (No Cosmetic)</option>
+                      {COSMETIC_CATALOG.map((c) => (
+                        <option key={c.catalogKey} value={c.catalogKey}>
+                          [{c.category}] {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-purple-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-purple-400"
+                    >
+                      Create Code
+                    </button>
+                  </div>
+                  {promoCodes.length > 0 && (
+                    <div className="max-h-24 overflow-y-auto space-y-1 pt-1">
+                      {promoCodes.map((pc) => (
+                        <div
+                          key={pc.code}
+                          className="flex items-center justify-between rounded border border-white/[0.06] bg-white/[0.03] px-2 py-1 text-[11px]"
+                        >
+                          <span className="font-mono font-bold text-purple-200">
+                            {pc.code}{' '}
+                            <span className="font-normal text-zinc-400">
+                              (+{pc.sparks}⚡{pc.catalogKey ? ` + ${pc.catalogKey}` : ''}) · {pc.uses}/{pc.maxUses}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePromoCode(pc.code)}
+                            className="text-zinc-500 hover:text-rose-300"
+                            title="Delete promo code"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </form>
               </div>
 
               {/* Global Announcement Composer */}
